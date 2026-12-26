@@ -1,0 +1,7 @@
+# Optional containerized visual-validation image (Linux / CI / Cloud parity).
+# Local Windows/macOS/Linux runs use @ldca/artifacts's `playwright-core` adapter against
+# an installed Chrome/Edge/Chromium binary to avoid duplicating a ~1GB browser inside ldca-base.
+FROM mcr.microsoft.com/playwright:v1.52.0-noble
+
+WORKDIR /visual
+CMD ["node", "-e", "console.log('LDCA visual validator image ready')"]

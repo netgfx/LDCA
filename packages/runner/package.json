@@ -1,0 +1,22 @@
+{
+  "name": "@ldca/runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/orchestrator.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ldca/agents": "workspace:*",
+    "@ldca/artifacts": "workspace:*",
+    "@ldca/contracts": "workspace:*",
+    "@ldca/gateway": "workspace:*",
+    "@ldca/runtime": "workspace:*",
+    "@ldca/storage": "workspace:*",
+    "@ldca/triggers": "workspace:*",
+    "yaml": "^2.7.1"
+  }
+}

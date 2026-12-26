@@ -1,0 +1,23 @@
+version: 1
+rules:
+  - id: inbox-task-file
+    enabled: true
+    source: "fs:inbox"
+    match:
+      kind: "task"
+    cooldownMs: 0
+    priority: 5
+    defaultAgent: "demo-builder"
+    approvalRequired: false
+
+  - id: github-labeled-issue
+    enabled: true
+    source: "webhook:github"
+    match:
+      action: "labeled"
+      label: "agent-ready"
+    dedupeField: "issueId"
+    cooldownMs: 300000
+    priority: 3
+    defaultAgent: "claude-code"
+    approvalRequired: true

@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "title": "LDCA Software Factory — End-to-End Task Flow (Local Podman)",
+    "theme": "light"
+  },
+  "nodes": [
+    { "id": "hooks", "label": "Listeners / Hooks", "sub": "inbox · webhook · cron · cli", "type": "client", "rank": 0 },
+    { "id": "rules", "label": "Criteria Engine", "sub": "filter · dedupe · cooldown", "type": "service", "rank": 1 },
+    { "id": "gateway", "label": "Gateway API + Tools", "sub": "Hono · SQLite queue · MCP", "type": "gateway", "rank": 2 },
+    { "id": "egress", "label": "Egress Audit Proxy", "sub": "allowlist · key inject", "type": "external", "rank": 3 },
+    { "id": "podman", "label": "Podman Sandbox", "sub": "non-root · read-only · caps", "type": "service", "rank": 3 },
+    { "id": "storage", "label": "Shared Storage", "sub": "worktrees · pkg caches", "type": "cache", "rank": 4 },
+    { "id": "verifier", "label": "Verifier Gate", "sub": "tests · lint · review", "type": "queue", "rank": 4 },
+    { "id": "output", "label": "Output Folder", "sub": "manifest · diff · events", "type": "database", "rank": 5 }
+  ],
+  "edges": [
+    { "from": "hooks", "to": "rules", "label": "raw event", "kind": "request", "transform": "event -> rule check" },
+    { "from": "rules", "to": "gateway", "label": "TaskEnvelope", "kind": "request", "transform": "dedupe + priority" },
+    { "from": "gateway", "to": "podman", "label": "lease + token", "kind": "request", "transform": "spawn Agent CLI" },
+    { "from": "podman", "to": "egress", "label": "API / LLM calls", "kind": "request", "transform": "inject host key", "waypoints": [[916, 162], [916, 122]] },
+    { "from": "podman", "to": "storage", "label": "worktree + cache", "kind": "cache" },
+    { "from": "podman", "to": "verifier", "label": "patch.diff", "kind": "queue", "transform": "clean test run" },
+    { "from": "verifier", "to": "output", "label": "verified bundle", "kind": "db", "transform": "checksum + summary" },
+    { "from": "verifier", "to": "gateway", "label": "pass / fail + report", "style": "dashed", "kind": "response", "transform": "state update / retry" }
+  ],
+  "flow": [
+    { "edge": ["hooks", "rules"], "color": "req", "dur": 1.3, "begin": 0.0 },
+    { "edge": ["rules", "gateway"], "color": "req", "dur": 1.4, "begin": 0.7 },
+    { "edge": ["gateway", "podman"], "color": "req", "dur": 1.5, "begin": 1.4 },
+    { "edge": ["podman", "egress"], "color": "req", "dur": 1.3, "begin": 2.1 },
+    { "edge": ["podman", "storage"], "color": "cache", "dur": 1.4, "begin": 2.3 },
+    { "edge": ["podman", "verifier"], "color": "queue", "dur": 1.5, "begin": 3.0 },
+    { "edge": ["verifier", "output"], "color": "db", "dur": 1.4, "begin": 3.8 },
+    { "edge": ["verifier", "gateway"], "color": "resp", "dur": 2.2, "begin": 4.2 }
+  ]
+}

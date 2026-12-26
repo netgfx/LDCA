@@ -1,0 +1,16 @@
+FROM docker.io/library/node:22-alpine
+
+# node:22-alpine already ships a non-root `node` user (UID 1000, GID 1000).
+RUN apk add --no-cache git ca-certificates \
+  && mkdir -p /bootstrap /workspace /cache \
+  && chown -R 1000:1000 /workspace /cache
+
+COPY agent-bootstrap.mjs /bootstrap/agent-bootstrap.mjs
+COPY verify-html.mjs /bootstrap/verify-html.mjs
+
+RUN chmod 0555 /bootstrap /bootstrap/agent-bootstrap.mjs /bootstrap/verify-html.mjs
+
+USER 1000:1000
+WORKDIR /workspace
+
+CMD ["node", "/bootstrap/agent-bootstrap.mjs"]

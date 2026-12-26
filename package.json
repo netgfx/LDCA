@@ -1,0 +1,23 @@
+{
+  "name": "ldca-software-factory",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "LDCA — Locally Deployed Cloud Agents: cross-platform TypeScript software factory (Podman local, Cloudflare Dynamic Workers ready)",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "ldca": "tsx packages/runner/src/cli.ts",
+    "doctor": "tsx packages/runner/src/cli.ts doctor",
+    "build-image": "tsx packages/runner/src/cli.ts build-image",
+    "run-once": "tsx packages/runner/src/cli.ts run-once",
+    "typecheck": "tsc -p tsconfig.base.json --noEmit && pnpm -r typecheck",
+    "test": "node --import tsx --test tests/contracts.test.ts tests/config.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}

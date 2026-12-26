@@ -1,0 +1,12 @@
+{
+  "kind": "task",
+  "title": "Generate LDCA setup, architecture, and stack HTML page",
+  "agent": "demo-builder",
+  "prompt": "Create a self-contained HTML page (ldca-stack-overview.html) documenting the local LDCA software factory setup, architecture layers (Triggers, Hono Gateway, Egress Proxy, Podman Sandbox, Shared Storage, Verifier Gate, Output Folder), technology stack (TypeScript, Node 22 node:sqlite, Hono, Podman, Zod), and future migration seam to Cloudflare Dynamic Workers.",
+  "approvalRequired": false,
+  "verify": {
+    "kind": "html-artifact",
+    "requiredFile": "ldca-stack-overview.html",
+    "requiredTerms": ["LDCA", "Podman", "Hono", "Dynamic Workers", "node:sqlite"]
+  }
+}

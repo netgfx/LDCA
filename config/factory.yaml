@@ -1,0 +1,147 @@
+# Single unified control file for the LDCA Software Factory.
+# Supports YAML (.yaml/.yml) or JSON (.json) — override with `--config <path>` or `LDCA_CONFIG`.
+version: 1
+
+gateway:
+  host: "0.0.0.0"
+  port: 4310
+
+runtime:
+  preferred: "podman" # "podman" | "docker"
+  image: "localhost/ldca-base:local"
+  network: "ldca-net"
+  cacheVolume: "ldca-cache"
+
+paths:
+  stateDir: ".ldca"
+  inboxDir: "inbox"
+  outputDir: "output"
+
+# Global defaults applied to tasks unless overridden by a rule or task payload
+defaults:
+  agent: "demo-builder"
+  authMode: "gateway-proxy" # "gateway-proxy" | "oauth-mount"
+  sandbox:
+    runtime: "podman"
+    cpus: 1
+    memoryMb: 512
+    pidsLimit: 128
+    timeoutSec: 180
+    egressAllowlist:
+      - "api.anthropic.com"
+      - "generativelanguage.googleapis.com"
+      - "api.openai.com"
+  verify:
+    kind: "html-artifact" # "html-artifact" | "none"
+    requiredFile: "ldca-stack-overview.html"
+    requiredTerms:
+      - "LDCA"
+      - "Podman"
+      - "Hono"
+      - "Dynamic Workers"
+    visual: true
+
+visual:
+  enabled: true
+  # browserPath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+  desktopViewport:
+    width: 1280
+    height: 800
+  narrowViewport:
+    width: 720
+    height: 800
+
+# Named agent profiles (or configure built-in adapter IDs directly).
+# Set model, thinkingEffort, temperature, maxTokens, maxTurns, systemPrompt / systemPromptFile,
+# extraArgs, non-secret env vars, and per-agent guardrails, skills, or MCP allowlists.
+agents:
+  demo-builder:
+    adapter: "demo-builder"
+    enabled: true
+    model: "deterministic-local"
+    thinkingEffort: "none"
+    temperature: 0
+
+  claude-code:
+    adapter: "claude-code"
+    enabled: true
+    model: "claude-sonnet-4-5"
+    thinkingEffort: "high"
+    temperature: 0.2
+    # maxTurns: 25
+    # systemPromptFile: "guardrails/system.md"
+    # guardrails: []
+    # skills: []
+    # mcps: [] # omit to inherit all enabled MCPs; set [] to disable all MCPs
+
+  gemini-cli:
+    adapter: "gemini-cli"
+    enabled: true
+    model: "gemini-2.5-pro"
+    thinkingEffort: "high"
+    temperature: 0.2
+
+  codex-cli:
+    adapter: "codex-cli"
+    enabled: true
+    model: "o4-mini"
+    thinkingEffort: "medium"
+
+# Global guardrails and skills loaded from files or directories (SKILL.md supported).
+# Paths resolve relative to this config file's directory (or repo root).
+guardrails: []
+  # - "guardrails/safety.md"
+  # - path: "guardrails/repo-rules.md"
+  #   name: "repo-rules"
+  #   enabled: true
+
+skills: []
+  # - "skills/my-skill"
+  # - "skills/other-skill/SKILL.md"
+
+# MCP servers (inline setup objects or paths to JSON/YAML files, including { mcpServers: {...} }).
+# Gateway MCPs (mode: "gateway") proxy through /broker/mcp/:name using a single encrypted host auth
+# session stored in SQLite until it expires (`pnpm ldca auth login <name>`, env var, or OAuth).
+mcps: []
+  # - name: "github"
+  #   mode: "gateway"
+  #   transport: "http"
+  #   url: "https://api.githubcopilot.com/mcp/"
+  #   allowedTools: []
+  #   auth:
+  #     strategy: "bearer" # "none" | "api-key" | "bearer" | "oauth"
+  #     envVar: "GITHUB_MCP_TOKEN"
+  #     ttlSec: 3600
+  # - path: "mcps/linear.json"
+  #   mode: "gateway"
+  #   auth:
+  #     strategy: "oauth"
+  #     tokenUrl: "https://api.linear.app/oauth/token"
+  #     clientIdEnv: "LINEAR_CLIENT_ID"
+  #     clientSecretEnv: "LINEAR_CLIENT_SECRET"
+  #     ttlSec: 3600
+
+# Trigger rules (inline here so config/rules.yaml is no longer required).
+# Legacy fallback: omit `rules` and set `paths.rulesFile` to load an external rules file.
+rules:
+  - id: inbox-task-file
+    enabled: true
+    source: "fs:inbox"
+    match:
+      kind: "task"
+    cooldownMs: 0
+    priority: 5
+    defaultAgent: "demo-builder"
+    approvalRequired: false
+
+  - id: github-labeled-issue
+    enabled: true
+    source: "webhook:github"
+    match:
+      action: "labeled"
+      label: "agent-ready"
+    dedupeField: "issueId"
+    cooldownMs: 300000
+    priority: 3
+    defaultAgent: "claude-code"
+    approvalRequired: true
