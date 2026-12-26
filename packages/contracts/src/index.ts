@@ -742,3 +742,235 @@ export interface WorkspaceRegistryStore {
   listWorkspaces(): Promise<WorkspaceRecord[]>;
   deleteWorkspace(id: string): Promise<boolean>;
 }
+
+// --- Phase 2: Strict Daemon vs Workspace Config Split & Trust Capabilities ---
+
+export const DaemonCeilingsSchema = z
+  .object({
+    cpus: z.number().positive().default(4),
+    memoryMb: z.number().int().min(128).default(4096),
+    pidsLimit: z.number().int().min(32).default(512),
+    timeoutSec: z.number().int().min(10).default(900),
+    maxConcurrentPerWorkspace: z.number().int().min(1).default(4),
+  })
+  .strict();
+export type DaemonCeilings = z.infer<typeof DaemonCeilingsSchema>;
+
+export const DaemonGrantsSchema = z
+  .object({
+    egressAllowlist: z
+      .array(z.string().min(1))
+      .default([
+        "api.anthropic.com",
+        "generativelanguage.googleapis.com",
+        "api.openai.com",
+      ]),
+    allowSubscriptionAuth: z.boolean().default(true),
+  })
+  .strict();
+export type DaemonGrants = z.infer<typeof DaemonGrantsSchema>;
+
+export const DaemonConfigSchema = z
+  .object({
+    version: z.literal(1).default(1),
+    gateway: z
+      .object({
+        controlHost: z.string().default("127.0.0.1"),
+        controlPort: z.number().int().default(4310),
+        hooksHost: z.string().default("127.0.0.1"),
+        hooksPort: z.number().int().default(4311),
+        brokerPort: z.number().int().default(4312),
+      })
+      .strict()
+      .default({}),
+    runtime: z
+      .object({
+        preferred: z.enum(["podman", "docker"]).default("podman"),
+        images: z
+          .record(z.string().min(1), z.string().min(1))
+          .default({ default: "localhost/ldca-base:local" }),
+        network: z.string().default("ldca-net"),
+      })
+      .strict()
+      .default({}),
+    visual: VisualConfigSchema.strict().default({}),
+    concurrency: z
+      .object({
+        maxGlobal: z.number().int().min(1).default(2),
+        maxVisual: z.number().int().min(1).default(1),
+        maxMemoryMb: z.number().int().min(256).default(4096),
+      })
+      .strict()
+      .default({}),
+    ceilings: DaemonCeilingsSchema.default({}),
+    grants: DaemonGrantsSchema.default({}),
+    allowedExtraArgs: z.record(AgentIdSchema, z.array(z.string().min(1))).default({}),
+    defaults: FactoryDefaultsSchema.strict().default({}),
+    labelPriorities: LabelPrioritiesSchema.default({}),
+    guardrails: z.array(ResourceRefSchema).default([]),
+    mcps: z.array(McpEntrySchema).default([]),
+  })
+  .strict();
+export type DaemonConfig = z.infer<typeof DaemonConfigSchema>;
+
+/** Workspace MCP auth intentionally omits host envVar / clientIdEnv / clientSecretEnv / tokenUrl. */
+export const WorkspaceMcpAuthSchema = z
+  .object({
+    strategy: z.enum(["none", "api-key", "bearer"]).default("none"),
+    headerName: z.string().min(1).optional(),
+    scheme: z.string().min(1).optional(),
+    ttlSec: z.number().int().positive().optional(),
+    loginHint: z.string().min(1).optional(),
+  })
+  .strict();
+export type WorkspaceMcpAuth = z.infer<typeof WorkspaceMcpAuthSchema>;
+
+export const WorkspaceMcpUseSchema = z
+  .object({
+    use: z.string().min(1),
+    enabled: z.boolean().default(true),
+    allowedTools: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+
+export const WorkspaceMcpInlineSchema = z
+  .object({
+    name: z.string().min(1),
+    enabled: z.boolean().default(true),
+    mode: z.enum(["gateway", "direct"]).default("gateway"),
+    transport: z.enum(["http", "sse", "stdio"]).default("http"),
+    url: z.string().url().optional(),
+    headers: z.record(z.string(), z.string()).default({}),
+    command: z.string().min(1).optional(),
+    args: z.array(z.string()).default([]),
+    cwd: z.string().min(1).optional(),
+    env: z.record(z.string(), z.string()).default({}),
+    allowedTools: z.array(z.string().min(1)).default([]),
+    auth: WorkspaceMcpAuthSchema.default({}),
+  })
+  .strict();
+
+export const WorkspaceMcpFileRefSchema = z
+  .object({
+    path: z.string().min(1),
+    name: z.string().min(1).optional(),
+    enabled: z.boolean().default(true),
+    mode: z.enum(["gateway", "direct"]).optional(),
+    auth: WorkspaceMcpAuthSchema.optional(),
+  })
+  .strict();
+
+export const WorkspaceMcpEntrySchema = z.union([
+  z.string().min(1),
+  WorkspaceMcpUseSchema,
+  WorkspaceMcpFileRefSchema,
+  WorkspaceMcpInlineSchema,
+]);
+export type WorkspaceMcpEntry = z.infer<typeof WorkspaceMcpEntrySchema>;
+
+export const WorkspaceSandboxSchema = z
+  .object({
+    cpus: z.number().positive().optional(),
+    memoryMb: z.number().int().min(128).optional(),
+    pidsLimit: z.number().int().min(32).optional(),
+    timeoutSec: z.number().int().min(10).optional(),
+    egressAllowlist: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+
+export const WorkspaceVerifySchema = z
+  .object({
+    kind: z.enum(["html-artifact", "none"]).optional(),
+    requiredFile: z.string().min(1).optional(),
+    requiredTerms: z.array(z.string()).optional(),
+    visual: z.boolean().optional(),
+  })
+  .strict();
+
+export const WorkspaceAgentProfileSchema = z
+  .object({
+    adapter: AgentIdSchema.optional(),
+    imageAlias: z.string().min(1).optional(),
+    enabled: z.boolean().default(true),
+    model: z.string().min(1).optional(),
+    thinkingEffort: ThinkingEffortSchema.optional(),
+    temperature: z.number().min(0).max(2).optional(),
+    maxTokens: z.number().int().positive().optional(),
+    maxTurns: z.number().int().positive().optional(),
+    systemPrompt: z.string().optional(),
+    systemPromptFile: z.string().min(1).optional(),
+    extraArgs: z.array(z.string()).default([]),
+    env: z.record(z.string(), z.string()).default({}),
+    guardrails: z.array(ResourceRefSchema).default([]),
+    skills: z.array(ResourceRefSchema).default([]),
+    mcps: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+export type WorkspaceAgentProfile = z.infer<typeof WorkspaceAgentProfileSchema>;
+
+export const WorkspaceHookConfigSchema = z
+  .object({
+    source: z.string().min(1),
+    verifier: z.enum(["github", "gitlab", "slack", "generic"]).default("generic"),
+    maxBodyBytes: z.number().int().positive().max(26_214_400).default(1_048_576),
+  })
+  .strict();
+
+export const WorkspaceConfigSchema = z
+  .object({
+    version: z.literal(1).default(1),
+    name: z.string().min(1).max(64).optional(),
+    inboxDir: z.string().min(1).default(".ldca-inbox"),
+    outputDir: z.string().min(1).optional(),
+    defaults: z
+      .object({
+        agent: z.string().min(1).optional(),
+        authMode: AuthModeSchema.optional(),
+        priority: PrioritySchema.optional(),
+        sandbox: WorkspaceSandboxSchema.optional(),
+        verify: WorkspaceVerifySchema.optional(),
+      })
+      .strict()
+      .optional(),
+    labelPriorities: LabelPrioritiesSchema.default({}),
+    agents: z.record(z.string().min(1), WorkspaceAgentProfileSchema).default({}),
+    guardrails: z.array(ResourceRefSchema).default([]),
+    skills: z.array(ResourceRefSchema).default([]),
+    mcps: z.array(WorkspaceMcpEntrySchema).default([]),
+    rules: z.array(TriggerRuleSchema).default([]),
+    hooks: z.record(z.string().min(1), WorkspaceHookConfigSchema).default({}),
+  })
+  .strict();
+export type WorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;
+
+export interface WorkspaceCapabilitySet {
+  egressAllowlist: string[];
+  mcpOrigins: string[];
+  sharedMcps: string[];
+  adapters: string[];
+  imageAliases: string[];
+  extraArgs: string[];
+  maxCpus: number;
+  maxMemoryMb: number;
+  maxPidsLimit: number;
+  maxTimeoutSec: number;
+  authModes: string[];
+  approvalBypassed: boolean;
+  verifyDisabled: boolean;
+  hooks: string[];
+}
+
+export interface ResolvedWorkspaceConfig {
+  workspaceId: string;
+  configPath: string;
+  inputDir: string;
+  inboxDir: string;
+  proposedOutputDir?: string;
+  configHash: string;
+  capabilities: WorkspaceCapabilitySet;
+  daemonGuardrailsCount: number;
+  resolved: ResolvedFactoryConfig;
+  hooks: Record<string, z.infer<typeof WorkspaceHookConfigSchema>>;
+  sharedMcpRefs: string[];
+  imageAliases: Record<string, string>;
+}

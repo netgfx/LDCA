@@ -88,6 +88,24 @@ export function computeMcpBindingHash(mcp: Pick<McpServerConfig, "url" | "auth">
 }
 
 /**
+ * Strictly resolve which auth scope owns an MCP credential.
+ * NEVER falls back from workspace scope to shared scope: shared credentials require
+ * both an explicit workspace `{ use: name }` ref AND a row in `auth_grants`.
+ */
+export async function resolveAuthScopeForMcp(params: {
+  mcpName: string;
+  workspaceId: string;
+  sharedMcpRefs: string[];
+  hasGrant: (name: string, workspaceId: string) => Promise<boolean>;
+}): Promise<string> {
+  if (params.sharedMcpRefs.includes(params.mcpName)) {
+    const granted = await params.hasGrant(params.mcpName, params.workspaceId);
+    if (granted) return SHARED_AUTH_SCOPE;
+  }
+  return params.workspaceId;
+}
+
+/**
  * Encrypted, persistent MCP auth session manager backed by SQLite (`auth_sessions`).
  * Keyed by `(scope, name)` so different workspaces defining the same MCP name never collide.
  * Uses AES-256-GCM with AAD `(scope, name, binding_hash)`, single-flight OAuth refresh,

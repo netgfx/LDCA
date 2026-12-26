@@ -4,7 +4,12 @@ import path from "node:path";
 import readline from "node:readline";
 import { getAgentAdapter, listAgentAdapters } from "@ldca/agents";
 import { runVisualValidation } from "@ldca/artifacts";
-import { DEFAULT_WORKSPACE_ID, type ResolvedAgentProfile, type TaskEnvelope } from "@ldca/contracts";
+import {
+  DEFAULT_WORKSPACE_ID,
+  SHARED_AUTH_SCOPE,
+  type ResolvedAgentProfile,
+  type TaskEnvelope,
+} from "@ldca/contracts";
 import {
   AuthSessionManager,
   createBrokerApp,
@@ -18,11 +23,22 @@ import { PodmanRuntimeAdapter } from "@ldca/runtime";
 import { LocalBlobStore, StorageLayout } from "@ldca/storage";
 import {
   CriteriaEngine,
+  getLdcaHome,
+  loadDaemonConfig,
   loadFactoryConfig,
   readInboxEvents,
   redactFactoryConfig,
 } from "@ldca/triggers";
 import { executeTask } from "./orchestrator.js";
+import {
+  attachWorkspace,
+  detachWorkspace,
+  initWorkspaceTemplate,
+  reloadWorkspace,
+  resolveWorkspace,
+  setWorkspaceStatus,
+  trustWorkspace,
+} from "./workspaces.js";
 
 const rootDir = process.cwd();
 
@@ -338,8 +354,243 @@ async function cmdConfig() {
   process.exit(1);
 }
 
+function getFlagValue(args: string[], flag: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === flag && args[i + 1]) return args[i + 1];
+    if (a.startsWith(`${flag}=`)) return a.slice(flag.length + 1);
+  }
+  return undefined;
+}
+
+function openDaemonDb(ldcaHome: string): { db: FactoryDatabase; blobStore: LocalBlobStore } {
+  const dbPath = path.join(ldcaHome, "factory.sqlite");
+  const blobsDir = path.join(ldcaHome, "blobs");
+  mkdirSync(blobsDir, { recursive: true });
+  const blobStore = new LocalBlobStore(blobsDir);
+  const db = new FactoryDatabase(dbPath, {
+    writeLegacyBlob: (workspaceId, bytes) => {
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const wsDir = path.join(blobsDir, workspaceId);
+      mkdirSync(wsDir, { recursive: true });
+      writeFileSync(path.join(wsDir, sha256), bytes);
+      return { blobKey: `${workspaceId}/${sha256}`, bytes: bytes.byteLength, sha256 };
+    },
+  });
+  return { db, blobStore };
+}
+
+async function cmdInit() {
+  const targetDir = positionals[1] ?? ".";
+  const name = getFlagValue(positionals, "--name");
+  const force = positionals.includes("--force");
+  const res = await initWorkspaceTemplate(targetDir, { name, force });
+  console.log(`Initialized workspace template:`);
+  console.log(`  config: ${res.configPath}`);
+  console.log(`  inbox:  ${res.inboxDir}`);
+  console.log(`Next: ldca attach "${path.resolve(targetDir)}" --output "<output-dir>"`);
+}
+
+async function cmdAttach() {
+  const inputDir = positionals[1];
+  if (!inputDir) {
+    console.error("Usage: ldca attach <dir> [--output <dir>] [--name <slug>] [--max-concurrent N] [--relocate <ws>] [--yes]");
+    process.exit(1);
+  }
+  const outputDir = getFlagValue(positionals, "--output");
+  const slug = getFlagValue(positionals, "--name");
+  const relocate = getFlagValue(positionals, "--relocate");
+  const maxConcRaw = getFlagValue(positionals, "--max-concurrent");
+  const maxConcurrent = maxConcRaw !== undefined ? Number(maxConcRaw) : undefined;
+  const daemon = await loadDaemonConfig(getLdcaHome());
+  const { db } = openDaemonDb(daemon.ldcaHome);
+  try {
+    const { workspace, config } = await attachWorkspace({
+      db,
+      daemon,
+      inputDir,
+      outputDir,
+      slug,
+      maxConcurrent,
+      relocate,
+    });
+    console.log(`${relocate ? "Relocated" : "Attached"} workspace "${workspace.slug}" (${workspace.id}):`);
+    console.log(`  input:  ${workspace.inputDir}`);
+    console.log(`  inbox:  ${config.inboxDir}`);
+    console.log(`  output: ${workspace.outputDir}`);
+    console.log(`  config: ${workspace.configPath}`);
+    console.log(`  caps:   egress=[${config.capabilities.egressAllowlist.join(", ")}] adapters=[${config.capabilities.adapters.join(", ")}] hooks=[${config.capabilities.hooks.join(", ")}]`);
+    if (config.sharedMcpRefs.length > 0) {
+      console.log(`  shared MCP refs (require \`ldca auth grant <mcp> --workspace ${workspace.slug}\`): ${config.sharedMcpRefs.join(", ")}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdDetach() {
+  const target = positionals[1];
+  if (!target) {
+    console.error("Usage: ldca detach <ws> [--cancel-running] [--purge]");
+    process.exit(1);
+  }
+  const daemon = await loadDaemonConfig(getLdcaHome());
+  const { db } = openDaemonDb(daemon.ldcaHome);
+  try {
+    const ws = await detachWorkspace({
+      db,
+      idOrSlug: target,
+      cancelRunning: positionals.includes("--cancel-running"),
+      purge: positionals.includes("--purge"),
+    });
+    console.log(`Detached workspace "${ws.slug}" (${ws.id}) [status=${positionals.includes("--purge") ? "purged" : ws.status}]. User files untouched.`);
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdList() {
+  const daemon = await loadDaemonConfig(getLdcaHome());
+  const { db } = openDaemonDb(daemon.ldcaHome);
+  try {
+    const list = await db.registry.listWorkspaces();
+    if (list.length === 0) {
+      console.log("No workspaces registered.");
+      return;
+    }
+    for (const w of list) {
+      console.log(`${w.slug}  (${w.id})  [${w.status}]  in="${w.inputDir || "(none)"}"  out="${w.outputDir || "(none)"}"`);
+      if (w.statusDetail) console.log(`    detail: ${w.statusDetail}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdReload() {
+  const target = positionals[1];
+  const daemon = await loadDaemonConfig(getLdcaHome());
+  const { db } = openDaemonDb(daemon.ldcaHome);
+  try {
+    const targets = target
+      ? [target]
+      : (await db.registry.listWorkspaces()).filter((w) => w.inputDir).map((w) => w.id);
+    for (const t of targets) {
+      const res = await reloadWorkspace({ db, daemon, idOrSlug: t });
+      console.log(`${res.workspace.slug} -> ${res.status}${res.expansions ? ` (${res.expansions.join(", ")})` : ""}${res.error ? ` (${res.error})` : ""}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdTrust() {
+  const target = positionals[1];
+  if (!target) {
+    console.error("Usage: ldca trust <ws>");
+    process.exit(1);
+  }
+  const daemon = await loadDaemonConfig(getLdcaHome());
+  const { db } = openDaemonDb(daemon.ldcaHome);
+  try {
+    const res = await trustWorkspace({ db, daemon, idOrSlug: target });
+    console.log(`Approved capabilities for "${res.workspace.slug}" (${res.workspace.id}).`);
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdPauseResume(next: "paused" | "active") {
+  const target = positionals[1];
+  if (!target) {
+    console.error(`Usage: ldca ${next === "paused" ? "pause" : "resume"} <ws>`);
+    process.exit(1);
+  }
+  const daemon = await loadDaemonConfig(getLdcaHome());
+  const { db } = openDaemonDb(daemon.ldcaHome);
+  try {
+    const ws = await setWorkspaceStatus(db, target, next);
+    console.log(`Workspace "${ws.slug}" is now ${ws.status}.`);
+  } finally {
+    db.close();
+  }
+}
+
 async function cmdAuth() {
   const sub = positionals[1] ?? "status";
+  const wsFlag = getFlagValue(positionals, "--workspace");
+  const sharedFlag = positionals.includes("--shared");
+
+  if (wsFlag || sharedFlag || sub === "grant") {
+    const daemon = await loadDaemonConfig(getLdcaHome());
+    const { db } = openDaemonDb(daemon.ldcaHome);
+    const authManager = new AuthSessionManager(db, daemon.ldcaHome, SHARED_AUTH_SCOPE);
+    try {
+      let scope = SHARED_AUTH_SCOPE;
+      if (wsFlag) {
+        const ws = await resolveWorkspace(db, wsFlag);
+        if (!ws) throw new Error(`Unknown workspace: ${wsFlag}`);
+        scope = ws.id;
+      }
+
+      if (sub === "grant") {
+        const mcpName = positionals[2];
+        if (!mcpName || !wsFlag) {
+          console.error("Usage: ldca auth grant <mcp-name> --workspace <ws>");
+          process.exit(1);
+        }
+        await db.authVault.grant(mcpName, scope);
+        console.log(`Granted shared MCP "${mcpName}" access to workspace "${wsFlag}" (${scope}).`);
+        return;
+      }
+
+      if (sub === "status") {
+        const rows = db.listAuthSessions(wsFlag ? scope : undefined);
+        if (rows.length === 0) {
+          console.log("No cached auth sessions.");
+          return;
+        }
+        for (const r of rows) {
+          console.log(`scope=${r.scope} name=${r.name} strategy=${r.strategy} v=${r.version} expires=${r.expiresAt ?? "never"}`);
+        }
+        return;
+      }
+
+      if (sub === "login") {
+        const mcpName = positionals[2];
+        if (!mcpName) {
+          console.error("Usage: ldca auth login <mcp-name> (--workspace <ws> | --shared) [--expires-in <sec>] [--token-stdin]");
+          process.exit(1);
+        }
+        const expiresRaw = getFlagValue(positionals, "--expires-in");
+        const expiresInSec = expiresRaw ? Number(expiresRaw) : undefined;
+        const fromStdin = positionals.includes("--token-stdin");
+        const token =
+          process.env.LDCA_AUTH_TOKEN?.trim() ||
+          (await readSecret(`Enter token/API key for MCP "${mcpName}" (scope=${scope}): `, fromStdin));
+        if (!token) throw new Error("Empty token provided; aborting.");
+        const saved = authManager.setToken(mcpName, "bearer", token, { scope, expiresInSec });
+        console.log(`Saved encrypted auth session for "${mcpName}" (scope=${scope}, expires=${saved.expiresAt ?? "never"}).`);
+        return;
+      }
+
+      if (sub === "logout") {
+        const mcpName = positionals[2];
+        if (!mcpName) {
+          console.error("Usage: ldca auth logout <mcp-name> (--workspace <ws> | --shared)");
+          process.exit(1);
+        }
+        const removed = authManager.clearToken(mcpName, scope);
+        console.log(removed ? `Cleared auth session for "${mcpName}" (scope=${scope}).` : `No auth session found for "${mcpName}" (scope=${scope}).`);
+        return;
+      }
+      console.error(`Unknown auth subcommand "${sub}". Available: status, login, logout, grant`);
+      process.exit(1);
+    } finally {
+      db.close();
+    }
+  }
+
   const cfg = await loadConfig();
   const storage = makeStorage(cfg);
   await storage.ensureLocalDirs();
@@ -366,7 +617,7 @@ async function cmdAuth() {
     if (sub === "login") {
       const mcpName = positionals[2];
       if (!mcpName) {
-        console.error("Usage: pnpm ldca auth login <mcp-name> [--expires-in <sec>] [--token-stdin]");
+        console.error("Usage: pnpm ldca auth login <mcp-name> [--workspace <ws> | --shared] [--expires-in <sec>] [--token-stdin]");
         process.exit(1);
       }
       const mcp = cfg.mcps.find((m) => m.name === mcpName);
@@ -378,11 +629,8 @@ async function cmdAuth() {
         console.log(`MCP "${mcpName}" has auth.strategy="none" — no login required.`);
         return;
       }
-      const expiresIdx = positionals.indexOf("--expires-in");
-      const expiresInSec =
-        expiresIdx !== -1 && positionals[expiresIdx + 1]
-          ? Number(positionals[expiresIdx + 1])
-          : mcp.auth.ttlSec;
+      const expiresRaw = getFlagValue(positionals, "--expires-in");
+      const expiresInSec = expiresRaw ? Number(expiresRaw) : mcp.auth.ttlSec;
       if (expiresInSec !== undefined && (!Number.isFinite(expiresInSec) || expiresInSec <= 0)) {
         console.error("Invalid --expires-in value (must be a positive number of seconds).");
         process.exit(1);
@@ -417,7 +665,7 @@ async function cmdAuth() {
       return;
     }
 
-    console.error(`Unknown auth subcommand "${sub}". Available: status, login, logout`);
+    console.error(`Unknown auth subcommand "${sub}". Available: status, login, logout, grant`);
     process.exit(1);
   } finally {
     db.close();
@@ -434,6 +682,14 @@ const handlers: Record<string, () => Promise<void>> = {
   visual: cmdVisual,
   config: cmdConfig,
   auth: cmdAuth,
+  init: cmdInit,
+  attach: cmdAttach,
+  detach: cmdDetach,
+  list: cmdList,
+  reload: cmdReload,
+  trust: cmdTrust,
+  pause: () => cmdPauseResume("paused"),
+  resume: () => cmdPauseResume("active"),
 };
 
 const handler = handlers[cmd];

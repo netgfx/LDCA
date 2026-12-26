@@ -18,6 +18,7 @@ export {
   EnvSecretProvider,
   LocalKeyProvider,
   computeMcpBindingHash,
+  resolveAuthScopeForMcp,
   loadOrCreateControlToken,
   type TokenResult,
 } from "./auth.js";

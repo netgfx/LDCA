@@ -34,6 +34,18 @@ export {
 } from "./config.js";
 
 export {
+  assertSafeRelativePath,
+  discoverWorkspaceConfig,
+  getLdcaHome,
+  isCapabilitySubset,
+  isForbiddenWorkspaceEnvKey,
+  loadAndResolveWorkspaceConfig,
+  loadDaemonConfig,
+  resolveContainedPath,
+  type LoadedDaemonConfig,
+} from "./workspace-config.js";
+
+export {
   buildEnvelopeForRule,
   extractEventLabels,
   getAgentMcps,
