@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LDCA — Current Architecture Map</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --paper: #f6f8fa;
+      --sheet: #ffffff;
+      --ink: #17212b;
+      --muted: #4e5e70;
+      --rule: #d0d9e2;
+      --rule-strong: #9fb0c2;
+      --signal: #0f5c99;
+      --signal-soft: #e9f2f9;
+      --edge: #c45112;
+      --edge-soft: #fdf0e8;
+      --ok: #166b4f;
+      --ok-soft: #e8f5ef;
+      --warn: #8f5300;
+      --warn-soft: #fdf5e4;
+      --accent: var(--signal);
+      --accent-soft: var(--signal-soft);
+      --font-sans: "IBM Plex Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "IBM Plex Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+    }
+    body[data-mode="cloud"] { --accent: var(--edge); --accent-soft: var(--edge-soft); }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 56px;
+      background:
+        linear-gradient(to right, rgba(208, 217, 226, 0.28) 1px, transparent 1px) 0 0 / 32px 32px,
+        linear-gradient(to bottom, rgba(208, 217, 226, 0.28) 1px, transparent 1px) 0 0 / 32px 32px,
+        var(--paper);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1200px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--rule-strong);
+      margin-bottom: 22px;
+    }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.02em; }
+    .sub { margin: 4px 0 0; color: var(--muted); font-size: 13px; max-width: 68ch; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .toolbar a, .mode-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+      background: var(--sheet);
+      border: 1px solid var(--rule-strong);
+      padding: 6px 12px;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .mode-switch { display: inline-flex; border: 1px solid var(--rule-strong); background: var(--sheet); padding: 2px; gap: 2px; }
+    .mode-btn { border: 0; padding: 5px 10px; color: var(--muted); background: transparent; }
+    .mode-btn.active { background: var(--accent-soft); color: var(--accent); }
+    .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .sheet { background: var(--sheet); border: 1px solid var(--rule); padding: 18px; }
+    .sheet h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-family: var(--font-mono); }
+    .layer {
+      border: 1px solid var(--rule);
+      background: var(--paper);
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    .layer:last-child { margin-bottom: 0; }
+    .layer-title { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 8px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; }
+    .comp {
+      text-align: left;
+      background: var(--sheet);
+      border: 1px solid var(--rule-strong);
+      border-top: 3px solid var(--accent);
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: background-color 120ms ease;
+    }
+    .comp:hover, .comp.selected { background: var(--accent-soft); border-color: var(--accent); }
+    .comp strong { display: block; font-size: 13px; color: var(--ink); }
+    .comp span { display: block; font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+    .comp.ok { border-top-color: var(--ok); }
+    .comp.edge { border-top-color: var(--edge); }
+    .comp.warn { border-top-color: var(--warn); }
+    .inspector h3 { margin: 0 0 6px; font-size: 17px; }
+    .pill {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 2px 7px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--rule-strong);
+      margin-bottom: 10px;
+    }
+    .inspector p { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
+    .inspector ul { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--ink); }
+    .inspector li { margin-bottom: 5px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      margin-top: 6px;
+    }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+    th { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; color: var(--muted); background: var(--paper); }
+    code { font-family: var(--font-mono); font-size: 11px; background: var(--paper); padding: 1px 4px; border: 1px solid var(--rule); }
+    .section { margin-top: 18px; }
+    .trust-note {
+      border-left: 3px solid var(--ok);
+      background: var(--ok-soft);
+      padding: 12px 14px;
+      font-size: 12.5px;
+      margin-top: 14px;
+    }
+  </style>
+</head>
+<body data-mode="local">
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="eyebrow">LDCA · Simplified Architecture Map</div>
+        <h1>The Whole System on One Page</h1>
+        <p class="sub">Click any block to inspect what it owns, what it never touches, and how it maps from local Podman today to Cloudflare Workers + Sandboxes later.</p>
+      </div>
+      <div class="toolbar">
+        <div class="mode-switch" role="group" aria-label="Deployment mode">
+          <button type="button" class="mode-btn active" data-mode="local">Local (Podman)</button>
+          <button type="button" class="mode-btn" data-mode="cloud">Cloud (Cloudflare)</button>
+        </div>
+        <a href="flow-diagram.html">Process Flow →</a>
+        <a href="../README.md">README</a>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="sheet">
+        <h2>Click a component to inspect</h2>
+
+        <div class="layer">
+          <div class="layer-title">Layer 1 · Operator &amp; Triggers</div>
+          <div class="cards">
+            <button type="button" class="comp selected" data-id="ui">
+              <strong>Control UI (BFF)</strong>
+              <span>packages/ui · :4320</span>
+            </button>
+            <button type="button" class="comp edge" data-id="hooks">
+              <strong>Hooks Listener</strong>
+              <span>:4311 (only tunnel port)</span>
+            </button>
+            <button type="button" class="comp" data-id="control">
+              <strong>Control API</strong>
+              <span>:4310 · Bearer token</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="layer">
+          <div class="layer-title">Layer 2 · Core Daemon &amp; Policy</div>
+          <div class="cards">
+            <button type="button" class="comp" data-id="daemon">
+              <strong>LdcaDaemon</strong>
+              <span>packages/runner</span>
+            </button>
+            <button type="button" class="comp" data-id="config">
+              <strong>Strict Config Split</strong>
+              <span>daemon.yaml vs ldca.yaml</span>
+            </button>
+            <button type="button" class="comp ok" data-id="vault">
+              <strong>SQLite &amp; Secret Vault</strong>
+              <span>AES-256-GCM · WFQ queue</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="layer">
+          <div class="layer-title">Layer 3 · Isolated Execution</div>
+          <div class="cards">
+            <button type="button" class="comp warn" data-id="relay">
+              <strong>ldca-relay Sidecar</strong>
+              <span>containers/relay.mjs</span>
+            </button>
+            <button type="button" class="comp warn" data-id="agent">
+              <strong>Agent Container</strong>
+              <span>claude · codex · gemini</span>
+            </button>
+            <button type="button" class="comp ok" data-id="verify">
+              <strong>Verifier &amp; Visual Gate</strong>
+              <span>--network=none · Chromium</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="layer">
+          <div class="layer-title">Layer 4 · Outputs &amp; Isolation</div>
+          <div class="cards">
+            <button type="button" class="comp ok" data-id="blobs">
+              <strong>Blob Store &amp; Bundles</strong>
+              <span>SHA-256 sealed artifacts</span>
+            </button>
+            <button type="button" class="comp ok" data-id="git">
+              <strong>Git Bundle Sync</strong>
+              <span>refs/ldca/&lt;taskId&gt;</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="sheet inspector" aria-live="polite">
+        <h2>Component Inspector</h2>
+        <h3 id="ins-title">Control UI (BFF)</h3>
+        <div class="pill" id="ins-meta">packages/ui · 127.0.0.1:4320</div>
+        <p id="ins-desc"></p>
+        <ul id="ins-points"></ul>
+        <div class="trust-note" id="ins-mode-note"></div>
+      </aside>
+    </div>
+
+    <section class="sheet section">
+      <h2>4 Ports at a Glance</h2>
+      <table>
+        <thead>
+          <tr><th>Port</th><th>Component</th><th>Who calls it</th><th>Expose publicly?</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>4320</code></td><td>Control UI &amp; BFF</td><td>Your browser only (<code>HttpOnly</code> cookie + CSRF)</td><td><strong>No</strong></td></tr>
+          <tr><td><code>4310</code></td><td>Control API</td><td>BFF &amp; CLI (<code>control.token</code>, rejects browser <code>Origin</code>)</td><td><strong>No</strong></td></tr>
+          <tr><td><code>4311</code></td><td>Hooks API</td><td>GitHub, GitLab, Slack, generic <code>curl</code> (HMAC/token verified)</td><td><strong>Yes — tunnel only this port</strong></td></tr>
+          <tr><td><code>4312</code></td><td>Broker API</td><td>Agent container only via <code>ldca-relay</code> (ephemeral task token)</td><td><strong>No</strong></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="sheet section">
+      <h2>9 Workspace Packages (Clean Mental Model)</h2>
+      <table>
+        <thead>
+          <tr><th>Package</th><th>One-line job</th><th>Cloudflare target</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>@ldca/contracts</code></td><td>Shared Zod schemas &amp; storage/runtime interfaces (pure)</td><td>Shared</td></tr>
+          <tr><td><code>@ldca/triggers</code></td><td>Rule matching, <code>p0–p9</code> label priorities, strict YAML loaders</td><td>Workers / Dynamic Workers</td></tr>
+          <tr><td><code>@ldca/gateway</code></td><td>Control, Hooks, Broker, LLM proxy, SQLite &amp; AES-256 vault</td><td>Workers + Durable Objects</td></tr>
+          <tr><td><code>@ldca/agents</code></td><td>Per-CLI session plans (isolated dirs, stdin prompts, guardrails)</td><td>Sandbox command builder</td></tr>
+          <tr><td><code>@ldca/runtime</code></td><td>Podman/Docker runner, internal networks, <code>ldca-relay</code>, verifier</td><td>Cloudflare Sandboxes</td></tr>
+          <tr><td><code>@ldca/storage</code></td><td>Content-addressed blob store (<code>&lt;ws&gt;/&lt;sha256&gt;</code>)</td><td>R2 object storage</td></tr>
+          <tr><td><code>@ldca/artifacts</code></td><td>Bundle writer &amp; origin-locked Playwright visual checks</td><td>R2 + Browser Rendering</td></tr>
+          <tr><td><code>@ldca/runner</code></td><td><code>ldca</code> CLI, <code>LdcaDaemon</code>, WFQ scheduler, <code>InboxScanner</code>, git bundles</td><td>Queues + Scheduler DO</td></tr>
+          <tr><td><code>@ldca/ui</code></td><td>React + Vite + Tailwind UI + loopback Hono BFF</td><td>Workers Assets / Pages</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <script>
+    const DATA = {
+      ui: {
+        title: "Control UI (BFF)",
+        meta: "packages/ui · 127.0.0.1:4320",
+        desc: "A single web console to manage the daemon, run the 5-step ldca.yaml Setup Wizard, start tasks or configure GitHub/GitLab webhooks, inspect sandboxed HTML previews/diffs, and edit daemon.yaml.",
+        points: [
+          "Keeps control.token strictly server-side (never sent to browser JS).",
+          "Blocks cross-origin POSTs, missing CSRF tokens, and non-loopback Hosts.",
+          "Works offline via SQLite when the daemon is stopped, so you can start it from the UI."
+        ],
+        local: "Served locally by `pnpm ldca ui` from `packages/ui/dist` over loopback Hono.",
+        cloud: "Deploys the React SPA to Workers Assets / Pages talking to `/api/*`."
+      },
+      hooks: {
+        title: "Hooks Listener",
+        meta: "packages/gateway/src/hooks.ts · :4311",
+        desc: "Receives signed webhooks at POST /w/:workspaceId/hooks/:hookId, verifies raw-byte HMAC/token signatures, enforces size caps, deduplicates delivery IDs, and immediately wakes the scheduler.",
+        points: [
+          "Supports GitHub, GitLab, Slack (v0 + timestamp), and generic HMAC.",
+          "Returns uniform 404 for unknown/inactive workspaces (no enumeration).",
+          "Only port you ever expose through Cloudflare Quick/Named Tunnel or ngrok."
+        ],
+        local: "Bound to `127.0.0.1:4311`; expose via `cloudflared tunnel --url http://127.0.0.1:4311`.",
+        cloud: "Pure Web Crypto router — runs unchanged on a Cloudflare Worker route."
+      },
+      control: {
+        title: "Control API",
+        meta: "packages/gateway/src/app.ts · :4310",
+        desc: "Operator-only API for health, workspace lifecycle (pause, resume, trust, reload, detach), direct task submission (POST /workspaces/:id/tasks), approve/cancel, and graceful shutdown.",
+        points: [
+          "Rejects any request carrying a browser Origin header (403).",
+          "Requires constant-time Bearer match against $LDCA_HOME/control.token.",
+          "Direct curl/API task launches resolve labelPriorities and dispatch immediately."
+        ],
+        local: "Strictly loopback `127.0.0.1:4310`; never tunnel this port.",
+        cloud: "Sits behind authenticated Worker admin routes or Cloudflare Access."
+      },
+      daemon: {
+        title: "LdcaDaemon",
+        meta: "packages/runner/src/daemon.ts",
+        desc: "Long-lived host process managing all attached workspace folders using a singleton lock, WFQ fair scheduling, InboxScanner stability checks, lease heartbeats, and Podman outage circuit breaker.",
+        points: [
+          "Runs orphan container cleanup on startup and graceful drain on `ldca down`.",
+          "Prevents one noisy workspace from starving others (Weighted Fair Queueing).",
+          "Dispatches each task through the isolated `ldca-relay` + agent container flow."
+        ],
+        local: "Started via `pnpm ldca up` or the UI Start Daemon button.",
+        cloud: "Maps to Durable Object Scheduler + Cloudflare Queues."
+      },
+      config: {
+        title: "Strict Config Split",
+        meta: "daemon.yaml vs ldca.yaml",
+        desc: "Separates host operator policy (ceilings, egress grants, shared MCPs, images) from per-project workspace config (agents, guardrails, skills, rules, labelPriorities, hooks).",
+        points: [
+          "Workspaces cannot raise ceilings, widen egress, or inject host secret env vars.",
+          "Relative paths are realpath-checked to block ../, UNC, drive, ADS, and symlink escapes.",
+          "Capability expansions pause hot-reload as `pending_trust` until operator approval."
+        ],
+        local: "Stored at `~/.ldca/daemon.yaml` and `<project>/ldca.yaml` (built easily in the UI Wizard).",
+        cloud: "Tenant config validated with the exact same `.strict()` Zod schemas."
+      },
+      vault: {
+        title: "SQLite & Secret Vault",
+        meta: "node:sqlite (WAL) · AES-256-GCM",
+        desc: "Single built-in SQLite database storing workspaces, tasks, leases, events, config snapshots, and encrypted MCP/webhook credentials with zero native compile steps.",
+        points: [
+          "Secrets encrypted with `(scope, name, binding_hash)` AAD.",
+          "Workspace MCP auth never falls back to shared daemon tokens.",
+          "Single-flight OAuth refresh + version-checked 401 invalidation."
+        ],
+        local: "Stored at `$LDCA_HOME/factory.sqlite` keyed by `LDCA_SECRET_KEY` or `.master.key`.",
+        cloud: "Maps to SQLite Durable Objects + Cloudflare Secrets Store."
+      },
+      relay: {
+        title: "ldca-relay Sidecar",
+        meta: "containers/relay.mjs · per-run",
+        desc: "Tiny bridge container joining the agent's DNS-disabled `--internal` network to the host network. Enforces exact allowlist egress on port 443 and forwards only `/broker/*` requests.",
+        points: [
+          "Holds zero provider secrets and zero task tokens at rest.",
+          "Blocks non-`/broker/*` paths (e.g. `/tasks`, `/daemon/*`) with 403.",
+          "Created and force-removed in `finally` for every task run."
+        ],
+        local: "Requires `localhost/ldca-relay:local` built from `containers/Containerfile.relay`.",
+        cloud: "Replaced by Dynamic Workers `globalOutbound` / Sandbox egress policies."
+      },
+      agent: {
+        title: "Agent Container",
+        meta: "claude-code · codex-cli · gemini-cli · demo-builder",
+        desc: "Ephemeral read-only Podman container with `cap-drop=ALL`, `no-new-privileges`, CPU/memory/PID limits, isolated `/tmp/ldca-session`, and stdin prompt delivery.",
+        points: [
+          "Never mounts host `~/.claude`, `~/.gemini`, `~/.codex`, or `.git`.",
+          "Tokens inherit via bare `-e NAME` (never passed in argv).",
+          "Delivers guardrails/skills as system prompt / AGENTS.md / GEMINI.md."
+        ],
+        local: "Runs in rootless Podman (Docker fallback) behind `ldca-relay`.",
+        cloud: "Runs inside Cloudflare Sandboxes / Containers (with `llm-proxy.ts` seam)."
+      },
+      verify: {
+        title: "Verifier & Visual Gate",
+        meta: "--network=none · playwright-core",
+        desc: "After the agent exits and uploaded artifacts are sealed, a second offline container checks outputs via stdin, followed by origin-locked headless Chromium desktop & narrow screenshots.",
+        points: [
+          "Runs strictly against hash-pinned sealed bytes (verified === published).",
+          "Playwright route handler locks requests to local artifact origin.",
+          "Skipped cleanly when `verify.kind` is `none`."
+        ],
+        local: "Uses local Podman `--network=none` + Chrome/Edge/Chromium.",
+        cloud: "Maps to offline Sandbox + Cloudflare Browser Rendering."
+      },
+      blobs: {
+        title: "Blob Store & Bundles",
+        meta: "@ldca/storage · @ldca/artifacts",
+        desc: "Content-addressed blob storage (`<stateDir>/blobs/<wsId>/<sha256>`) with no cross-workspace dedupe, writing immutable output bundles under `<output>/<slug>--<id6>/<date>/<taskId>/`.",
+        points: [
+          "Contains `artifacts/`, `screenshots/`, `manifest.json`, `events.jsonl`, `logs.txt`, and `summary.md`.",
+          "UI serves HTML artifacts with `sandbox=\"\"` + `default-src 'none'` CSP."
+        ],
+        local: "Plain files on disk inside your chosen output folder.",
+        cloud: "Maps cleanly to Cloudflare R2 bucket prefixes."
+      },
+      git: {
+        title: "Git Bundle Sync",
+        meta: "packages/runner/src/repo-bundle.ts",
+        desc: "Snapshots the host repository HEAD into a temporary `git bundle` (excluding untracked secrets and `.ldca-inbox/`) and imports agent commits safely into `refs/ldca/<taskId>`.",
+        points: [
+          "Disables `core.hooksPath` and `core.fsmonitor` during fetch-back.",
+          "Never modifies your checked-out branch or working tree.",
+          "UI Shows read-only diff with copyable `git checkout` / `git merge` commands."
+        ],
+        local: "Works on any git repo attached via UI Wizard or `ldca attach`.",
+        cloud: "Bundle bytes flow over R2 / Sandbox API."
+      }
+    };
+
+    let currentId = "ui";
+    let currentMode = "local";
+
+    function render() {
+      const d = DATA[currentId];
+      document.getElementById("ins-title").textContent = d.title;
+      document.getElementById("ins-meta").textContent = d.meta;
+      document.getElementById("ins-desc").textContent = d.desc;
+      document.getElementById("ins-points").innerHTML = d.points.map((p) => `<li>${p}</li>`).join("");
+      document.getElementById("ins-mode-note").innerHTML =
+        `<strong>${currentMode === "local" ? "Local (Podman)" : "Cloud (Cloudflare)"}:</strong> ` +
+        d[currentMode].replace(/`([^`]+)`/g, "<code>$1</code>");
+    }
+
+    document.querySelectorAll(".comp").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".comp").forEach((b) => b.classList.remove("selected"));
+        btn.classList.add("selected");
+        currentId = btn.dataset.id;
+        render();
+      });
+    });
+
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentMode = btn.dataset.mode;
+        document.body.dataset.mode = currentMode;
+        render();
+      });
+    });
+
+    render();
+  </script>
+</body>
+</html>
