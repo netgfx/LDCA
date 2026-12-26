@@ -23,6 +23,8 @@ import {
 } from "./api";
 import { FolderPickerModal } from "./components/FolderPickerModal";
 import { LaunchView } from "./components/LaunchView";
+import { RunsView } from "./components/RunsView";
+import { SettingsView } from "./components/SettingsView";
 import { WizardView } from "./components/WizardView";
 
 type NavTab = "dashboard" | "wizard" | "launch" | "runs" | "settings";
@@ -77,6 +79,7 @@ export function App() {
   const [wizardEditWs, setWizardEditWs] = useState<WorkspaceSummary | null>(null);
   const [launchWs, setLaunchWs] = useState<WorkspaceSummary | null>(null);
   const [launchInitialTab, setLaunchInitialTab] = useState<"task" | "webhooks">("task");
+  const [selectedRun, setSelectedRun] = useState<{ taskId: string; workspaceId?: string } | null>(null);
 
   const [detachTarget, setDetachTarget] = useState<WorkspaceSummary | null>(null);
   const [detachCancelRunning, setDetachCancelRunning] = useState(false);
@@ -174,8 +177,8 @@ export function App() {
             [
               ["dashboard", "Dashboard"],
               ["wizard", "Setup Wizard"],
-              ["runs", "Runs (U4)"],
-              ["settings", "Settings (U4)"],
+              ["runs", "Runs"],
+              ["settings", "Settings"],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -579,7 +582,14 @@ export function App() {
                   </thead>
                   <tbody className="divide-y divide-[#e4eaf0]">
                     {tasks.slice(0, 12).map((t) => (
-                      <tr key={t.id}>
+                      <tr
+                        key={t.id}
+                        className="cursor-pointer hover:bg-[#e9f2f9]/50"
+                        onClick={() => {
+                          setSelectedRun({ taskId: t.id, workspaceId: t.workspaceId });
+                          setTab("runs");
+                        }}
+                      >
                         <td className="px-4 py-2">
                           <div className="font-medium text-[#17212b]">{t.envelope?.title ?? t.id}</div>
                           <div className="font-mono-tech text-[11px] text-[#4e5e70]">{t.id}</div>
@@ -636,19 +646,10 @@ export function App() {
             await refresh();
           }}
         />
+      ) : tab === "runs" ? (
+        <RunsView workspaces={workspaces} initialTask={selectedRun} />
       ) : (
-        <section className="sheet p-6">
-          <div className="font-mono-tech mb-1 text-[11px] uppercase tracking-wider text-[#0f5c99]">
-            Planned Next Phase
-          </div>
-          <h2 className="m-0 text-base font-semibold text-[#17212b]">
-            {tab === "runs" && "Runs, Artifacts & Diff Inspector (Phase U4)"}
-            {tab === "settings" && "Daemon Configuration Editor (Phase U4)"}
-          </h2>
-          <p className="mt-2 max-w-2xl text-xs text-[#4e5e70]">
-            Use Dashboard to operate the daemon and workspaces, or Setup Wizard to build and attach validated <code className="font-mono-tech">ldca.yaml</code> configs.
-          </p>
-        </section>
+        <SettingsView />
       )}
 
       {/* Folder Picker Verification Modal */}

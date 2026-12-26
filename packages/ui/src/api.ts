@@ -251,6 +251,109 @@ export interface LaunchContext {
   }>;
 }
 
+export interface RunDetailResponse {
+  task: TaskSummary & {
+    leaseEpoch?: number;
+    attempts?: number;
+    maxAttempts?: number;
+    envelope?: {
+      title?: string;
+      prompt?: string;
+      agent?: string;
+      priority?: number;
+      createdAt?: string;
+      approvalRequired?: boolean;
+      trigger?: { source?: string; ruleId?: string };
+    };
+  };
+  workspace: {
+    id: string;
+    slug: string;
+    inputDir: string;
+    outputDir: string;
+  };
+  events: Array<{
+    ts: string;
+    source: string;
+    kind: string;
+    message: string;
+    data?: Record<string, unknown>;
+  }>;
+  dbArtifacts: Array<{
+    filename: string;
+    bytes: number;
+    sha256: string;
+    contentType: string;
+    sealed?: boolean;
+  }>;
+  bundle: {
+    dir: string;
+    logsText: string | null;
+    manifest: Record<string, unknown> | null;
+    summaryText: string | null;
+    artifacts: string[];
+    screenshots: string[];
+    htmlPreviewFile: string | null;
+  } | null;
+  gitDiff: {
+    available: boolean;
+    refName: string | null;
+    commitSha: string | null;
+    stat: string;
+    diff: string;
+  };
+}
+
+export interface DaemonSettingsResponse {
+  ldcaHome: string;
+  configPath: string;
+  exists: boolean;
+  config: {
+    version: 1;
+    gateway: {
+      controlHost: string;
+      controlPort: number;
+      hooksHost: string;
+      hooksPort: number;
+      brokerPort: number;
+    };
+    runtime: {
+      preferred: "podman" | "docker";
+      images: Record<string, string>;
+      network: string;
+    };
+    visual: {
+      enabled: boolean;
+      browserPath?: string;
+      desktopViewport: { width: number; height: number };
+      narrowViewport: { width: number; height: number };
+    };
+    concurrency: {
+      maxGlobal: number;
+      maxVisual: number;
+      maxMemoryMb: number;
+    };
+    ceilings: {
+      cpus: number;
+      memoryMb: number;
+      pidsLimit: number;
+      timeoutSec: number;
+      maxConcurrentPerWorkspace: number;
+    };
+    grants: {
+      egressAllowlist: string[];
+      allowSubscriptionAuth: boolean;
+    };
+    allowedExtraArgs: Record<string, string[]>;
+    defaults: WizardContext["defaults"];
+    labelPriorities: Record<string, number>;
+    guardrails: unknown[];
+    mcps: unknown[];
+  };
+  yaml: string;
+  parseError: string | null;
+}
+
 export const api = {
   getDaemon: () => apiFetch<{ daemon: DaemonInfo; runtimeProbe: RuntimeProbeInfo }>("/api/daemon"),
   startDaemon: () => apiFetch<{ started: boolean; status: DaemonInfo; error?: string }>("/api/daemon/start", { method: "POST" }),
@@ -369,4 +472,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getRunDetail: (taskId: string, workspaceId?: string) =>
+    apiFetch<RunDetailResponse>(
+      `/api/runs/${encodeURIComponent(taskId)}${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`
+    ),
+  approveRun: (taskId: string, workspaceId?: string) =>
+    apiFetch<{ task: TaskSummary }>(
+      `/api/runs/${encodeURIComponent(taskId)}/approve${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`,
+      { method: "POST" }
+    ),
+  cancelRun: (taskId: string, workspaceId?: string) =>
+    apiFetch<{ task: TaskSummary }>(
+      `/api/runs/${encodeURIComponent(taskId)}/cancel${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`,
+      { method: "POST" }
+    ),
+  getDaemonSettings: () => apiFetch<DaemonSettingsResponse>("/api/settings/daemon"),
+  saveDaemonSettings: (body: { config?: unknown; rawYaml?: string }) =>
+    apiFetch<{ ok: boolean; configPath: string; config: DaemonSettingsResponse["config"]; yaml: string; reloadedDaemon: boolean }>(
+      "/api/settings/daemon",
+      { method: "POST", body: JSON.stringify(body) }
+    ),
 };

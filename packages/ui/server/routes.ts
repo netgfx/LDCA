@@ -12,6 +12,7 @@ import {
 } from "./daemon-client.js";
 import { listDirectories, pickFolderNative } from "./folder-picker.js";
 import { mountLaunchRoutes } from "./launch-routes.js";
+import { mountRunsAndSettingsRoutes } from "./runs-routes.js";
 import { mountWizardRoutes } from "./wizard-routes.js";
 
 export interface UiRouteContext {
@@ -385,4 +386,5 @@ export function mountUiRoutes(app: Hono, ctx: UiRouteContext) {
 
   mountWizardRoutes(app, ctx.ldcaHome);
   mountLaunchRoutes(app, ctx.ldcaHome, { hooksBaseUrlOverride: ctx.hooksBaseUrlOverride });
+  mountRunsAndSettingsRoutes(app, ctx.ldcaHome);
 }
