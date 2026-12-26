@@ -1,6 +1,36 @@
-import type { AgentAdapter, AgentId, ResolvedAgentProfile, TaskEnvelope } from "@ldca/contracts";
+import type {
+  AgentAdapter,
+  AgentId,
+  AuthMode,
+  McpServerConfig,
+  ResolvedAgentProfile,
+  TaskEnvelope,
+} from "@ldca/contracts";
 
-const RESERVED_ENV_KEYS = new Set(["LDCA_GATEWAY_URL", "LDCA_TASK_TOKEN", "LDCA_AGENT_MODE"]);
+const RESERVED_ENV_KEYS = new Set([
+  "LDCA_GATEWAY_URL",
+  "LDCA_TASK_TOKEN",
+  "LDCA_AGENT_MODE",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+]);
+
+export interface SessionFileSpec {
+  path: string;
+  content: string;
+  mode?: number;
+}
+
+export interface AgentSessionPlan {
+  adapter: AgentId;
+  env: Record<string, string>;
+  cliCommand: string[];
+  stdinPrompt: string;
+  filesToWrite: SessionFileSpec[];
+}
 
 export function buildComposedSystemPrompt(profile?: ResolvedAgentProfile): string | undefined {
   if (!profile) return undefined;
@@ -46,12 +76,176 @@ export function buildProfileEnv(mode: AgentId, profile?: ResolvedAgentProfile): 
   return env;
 }
 
+function buildSanitizedMcpMap(
+  mcps: McpServerConfig[],
+  gatewayBaseUrl?: string
+): Record<string, Record<string, unknown>> {
+  const map: Record<string, Record<string, unknown>> = {};
+  for (const m of mcps) {
+    if (!m.enabled) continue;
+    if (m.mode === "gateway" && gatewayBaseUrl) {
+      map[m.name] = {
+        type: "http",
+        url: `${gatewayBaseUrl}/broker/mcp/${encodeURIComponent(m.name)}`,
+      };
+    } else if (m.transport === "stdio" && m.command) {
+      map[m.name] = {
+        command: m.command,
+        args: m.args,
+        ...(m.cwd ? { cwd: m.cwd } : {}),
+        ...(Object.keys(m.env).length > 0 ? { env: m.env } : {}),
+      };
+    } else if (m.url) {
+      map[m.name] = {
+        type: m.transport,
+        url: m.url,
+      };
+    }
+  }
+  return map;
+}
+
+/**
+ * Phase 5 isolated per-run session plan generator (single source of truth for tests and container bootstrap).
+ * - Isolates HOME / CLAUDE_CONFIG_DIR / CODEX_HOME under `/tmp/ldca-session` per container run.
+ * - Feeds prompts via stdin (never positional argv, eliminating `--` injection and 128 KiB argv limits).
+ * - Writes guardrails/skills into AGENTS.md (Codex), GEMINI.md (Gemini), or system prompt file (Claude).
+ * - Never includes host secrets in filesToWrite or env.
+ */
+export function buildAgentSessionPlan(params: {
+  task: TaskEnvelope;
+  profile: ResolvedAgentProfile;
+  mcps?: McpServerConfig[];
+  authMode?: AuthMode;
+  gatewayBaseUrl?: string;
+}): AgentSessionPlan {
+  const { task, profile } = params;
+  const mcps = params.mcps ?? [];
+  const authMode = params.authMode ?? task.authMode ?? "subscription";
+  const gatewayBaseUrl = params.gatewayBaseUrl;
+  const composed = buildComposedSystemPrompt(profile);
+  const env: Record<string, string> = {
+    ...buildProfileEnv(profile.adapter, profile),
+    HOME: "/tmp/ldca-session/home",
+  };
+  const filesToWrite: SessionFileSpec[] = [];
+  const mcpServers = buildSanitizedMcpMap(mcps, gatewayBaseUrl);
+
+  if (profile.adapter === "demo-builder") {
+    return {
+      adapter: "demo-builder",
+      env,
+      cliCommand: ["node", "/bootstrap/agent-bootstrap.mjs"],
+      stdinPrompt: task.prompt,
+      filesToWrite,
+    };
+  }
+
+  if (profile.adapter === "claude-code") {
+    env.CLAUDE_CONFIG_DIR = "/tmp/ldca-session/claude";
+    if (authMode === "gateway-proxy" && gatewayBaseUrl) {
+      env.ANTHROPIC_BASE_URL = `${gatewayBaseUrl}/broker/llm/anthropic`;
+    }
+    const mcpPath = "/tmp/ldca-session/mcp.json";
+    filesToWrite.push({
+      path: mcpPath,
+      content: JSON.stringify({ mcpServers }, null, 2) + "\n",
+      mode: 0o600,
+    });
+    const cmd = [
+      "claude",
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--no-session-persistence",
+      "--permission-mode",
+      "bypassPermissions",
+      "--mcp-config",
+      mcpPath,
+      "--strict-mcp-config",
+    ];
+    if (profile.model) cmd.push("--model", profile.model);
+    if (profile.thinkingEffort && profile.thinkingEffort !== "none") {
+      cmd.push("--effort", profile.thinkingEffort);
+    }
+    if (profile.maxTurns) cmd.push("--max-turns", String(profile.maxTurns));
+    if (composed) {
+      const sysPath = "/tmp/ldca-session/system-prompt.md";
+      filesToWrite.push({ path: sysPath, content: composed + "\n", mode: 0o600 });
+      cmd.push("--append-system-prompt-file", sysPath);
+    }
+    if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
+    return { adapter: "claude-code", env, cliCommand: cmd, stdinPrompt: task.prompt, filesToWrite };
+  }
+
+  if (profile.adapter === "codex-cli") {
+    if (profile.thinkingEffort === "max") {
+      throw new Error(
+        `Agent "${profile.name}" uses adapter "codex-cli" which does not support thinkingEffort="max" (use none, low, medium, or high).`
+      );
+    }
+    env.CODEX_HOME = "/tmp/ldca-session/codex";
+    const tomlLines: string[] = [];
+    if (authMode === "gateway-proxy" && gatewayBaseUrl) {
+      tomlLines.push(
+        `model_provider = "ldca"`,
+        `[model_providers.ldca]`,
+        `name = "LDCA Broker"`,
+        `base_url = "${gatewayBaseUrl}/broker/llm/openai"`
+      );
+    }
+    for (const [name, def] of Object.entries(mcpServers)) {
+      if (typeof def.command === "string") {
+        tomlLines.push(`[mcp_servers.${JSON.stringify(name)}]`, `command = ${JSON.stringify(def.command)}`);
+        if (Array.isArray(def.args)) {
+          tomlLines.push(`args = ${JSON.stringify(def.args)}`);
+        }
+      }
+    }
+    filesToWrite.push({
+      path: "/tmp/ldca-session/codex/config.toml",
+      content: tomlLines.join("\n") + "\n",
+      mode: 0o600,
+    });
+    if (composed) {
+      filesToWrite.push({
+        path: "/tmp/ldca-session/codex/AGENTS.md",
+        content: composed + "\n",
+        mode: 0o600,
+      });
+    }
+    const cmd = ["codex", "exec", "--json"];
+    if (profile.model) cmd.push("-m", profile.model);
+    if (profile.thinkingEffort && profile.thinkingEffort !== "none") {
+      cmd.push("-c", `model_reasoning_effort=${profile.thinkingEffort}`);
+    }
+    if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
+    cmd.push("-"); // read prompt from stdin
+    return { adapter: "codex-cli", env, cliCommand: cmd, stdinPrompt: task.prompt, filesToWrite };
+  }
+
+  // gemini-cli
+  filesToWrite.push({
+    path: "/tmp/ldca-session/home/.gemini/settings.json",
+    content: JSON.stringify({ mcpServers }, null, 2) + "\n",
+    mode: 0o600,
+  });
+  if (composed) {
+    filesToWrite.push({
+      path: "/tmp/ldca-session/home/.gemini/GEMINI.md",
+      content: composed + "\n",
+      mode: 0o600,
+    });
+  }
+  const cmd = ["gemini", "--output-format", "stream-json"];
+  if (profile.model) cmd.push("-m", profile.model);
+  if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
+  return { adapter: "gemini-cli", env, cliCommand: cmd, stdinPrompt: task.prompt, filesToWrite };
+}
+
 /**
  * Pluggable agent CLI registry.
- * - `demo-builder` runs deterministically inside Podman with zero API keys ($0 local E2E).
- * - `claude-code`, `gemini-cli`, and `codex-cli` map unified factory config
- *   (model, thinkingEffort, maxTurns, composed system prompt + guardrails/skills, extraArgs)
- *   into headless CLI argument arrays (never shell-interpolated).
  */
 const ADAPTERS: Record<AgentId, AgentAdapter> = {
   "demo-builder": {
@@ -85,7 +279,6 @@ const ADAPTERS: Record<AgentId, AgentAdapter> = {
     requiresApiKey: true,
     buildContainerEnv: (_task, profile) => buildProfileEnv("gemini-cli", profile),
     buildCliCommand: (task: TaskEnvelope, profile?: ResolvedAgentProfile) => {
-      // Never silently drop system prompt, guardrails, or skills (B10).
       const composed = buildComposedSystemPrompt(profile);
       const effectivePrompt = composed
         ? `[SYSTEM INSTRUCTIONS & GUARDRAILS]\n${composed}\n\n[TASK]\n${task.prompt}`
@@ -107,7 +300,6 @@ const ADAPTERS: Record<AgentId, AgentAdapter> = {
           `Agent "${profile.name}" uses adapter "codex-cli" which does not support thinkingEffort="max" (use none, low, medium, or high).`
         );
       }
-      // Never silently drop system prompt, guardrails, or skills (B10).
       const composed = buildComposedSystemPrompt(profile);
       const effectivePrompt = composed
         ? `[SYSTEM INSTRUCTIONS & GUARDRAILS]\n${composed}\n\n[TASK]\n${task.prompt}`

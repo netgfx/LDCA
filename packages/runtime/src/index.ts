@@ -232,6 +232,177 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     await runBinary(bin, ["rm", "-f", name], { timeoutMs: 10_000 });
   }
 
+  /** Create a per-run --internal network with DNS disabled (falls back to --internal if unsupported). */
+  async ensureInternalNetwork(name: string): Promise<void> {
+    const bin = await this.getBin();
+    const check = await runBinary(bin, ["network", "exists", name], { timeoutMs: 8000 });
+    if (check.exitCode === 0) return;
+    let res = await runBinary(bin, ["network", "create", "--internal", "--disable-dns", name], {
+      timeoutMs: 10_000,
+    });
+    if (res.exitCode !== 0 && /unknown flag|disable-dns/i.test(res.stderr)) {
+      res = await runBinary(bin, ["network", "create", "--internal", name], { timeoutMs: 10_000 });
+    }
+    if (res.exitCode !== 0 && !res.stderr.includes("already exists")) {
+      throw new Error(`Failed to create internal network ${name}: ${res.stderr}`);
+    }
+  }
+
+  /** Remove stale containers labeled with this LDCA install ID (safe orphan recovery). */
+  async cleanupOrphanContainers(installId: string): Promise<number> {
+    const bin = await this.getBin();
+    const list = await runBinary(
+      bin,
+      ["ps", "-a", "--filter", `label=ldca.install=${installId}`, "--format", "{{.Names}}"],
+      { timeoutMs: 10_000 }
+    );
+    if (list.exitCode !== 0) return 0;
+    const names = list.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const n of names) {
+      await runBinary(bin, ["rm", "-f", n], { timeoutMs: 10_000 });
+    }
+    return names.length;
+  }
+
+  /** Build hardened argv for the per-run ldca-relay container (zero secrets stored inside). */
+  buildRelayRunArgs(params: {
+    name: string;
+    relayImage: string;
+    internalNetwork: string;
+    hostNetwork: string;
+    hostBrokerUrl: string;
+    egressAllowlist: string[];
+    installId: string;
+    workspaceId: string;
+    taskId: string;
+  }): string[] {
+    return [
+      "run",
+      "--rm",
+      "--init",
+      "--name",
+      params.name,
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,noexec,nosuid,size=16m",
+      "--memory",
+      "128m",
+      "--pids-limit",
+      "64",
+      "--label",
+      `ldca.install=${params.installId}`,
+      "--label",
+      `ldca.workspace=${params.workspaceId}`,
+      "--label",
+      `ldca.task=${params.taskId}`,
+      "--network",
+      params.internalNetwork,
+      "--network",
+      params.hostNetwork,
+      "-e",
+      `LDCA_HOST_BROKER_URL=${params.hostBrokerUrl}`,
+      "-e",
+      `LDCA_EGRESS_ALLOWLIST=${params.egressAllowlist.join(",")}`,
+      params.relayImage,
+    ];
+  }
+
+  /**
+   * Build hardened argv for an isolated agent container wired strictly through ldca-relay.
+   * Uses bare `-e NAME` inheritance for secrets so tokens never appear in host process arguments,
+   * and NEVER mounts ~/.claude, ~/.gemini, ~/.codex, or /cache.
+   */
+  buildIsolatedAgentRunArgs(params: {
+    name: string;
+    image: string;
+    internalNetwork: string;
+    relayHost: string;
+    relayBrokerPort?: number;
+    relayProxyPort?: number;
+    cpus: number;
+    memoryMb: number;
+    pidsLimit: number;
+    agentMode: string;
+    installId: string;
+    workspaceId: string;
+    taskId: string;
+    attempt: number;
+    hasSubscriptionToken?: boolean;
+    extraEnv?: Record<string, string>;
+  }): string[] {
+    const brokerPort = params.relayBrokerPort ?? 4312;
+    const proxyPort = params.relayProxyPort ?? 8888;
+    const proxyUrl = `http://${params.relayHost}:${proxyPort}`;
+    const args: string[] = [
+      "run",
+      "--rm",
+      "--init",
+      "--name",
+      params.name,
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,noexec,nosuid,size=64m",
+      "--tmpfs",
+      "/tmp/ldca-session:rw,nosuid,size=64m",
+      "--tmpfs",
+      "/workspace:rw,nosuid,size=512m,mode=1777",
+      "--cpus",
+      String(params.cpus),
+      "--memory",
+      `${params.memoryMb}m`,
+      "--pids-limit",
+      String(params.pidsLimit),
+      "--label",
+      `ldca.install=${params.installId}`,
+      "--label",
+      `ldca.workspace=${params.workspaceId}`,
+      "--label",
+      `ldca.task=${params.taskId}`,
+      "--label",
+      `ldca.attempt=${params.attempt}`,
+      "--network",
+      params.internalNetwork,
+      "-e",
+      "HOME=/tmp/ldca-session/home",
+      "-e",
+      `HTTP_PROXY=${proxyUrl}`,
+      "-e",
+      `HTTPS_PROXY=${proxyUrl}`,
+      "-e",
+      `NO_PROXY=127.0.0.1,localhost,${params.relayHost}`,
+    ];
+
+    if (params.extraEnv) {
+      for (const [k, v] of Object.entries(params.extraEnv)) {
+        if (k === "LDCA_GATEWAY_URL" || k === "LDCA_TASK_TOKEN" || k === "CLAUDE_CODE_OAUTH_TOKEN") {
+          continue;
+        }
+        args.push("-e", `${k}=${v}`);
+      }
+    }
+
+    args.push(
+      "-e",
+      `LDCA_GATEWAY_URL=http://${params.relayHost}:${brokerPort}`,
+      "-e",
+      "LDCA_TASK_TOKEN",
+      "-e",
+      `LDCA_AGENT_MODE=${params.agentMode}`
+    );
+    if (params.hasSubscriptionToken) {
+      args.push("-e", "CLAUDE_CODE_OAUTH_TOKEN");
+    }
+    args.push(params.image, "node", "/bootstrap/agent-bootstrap.mjs");
+    return args;
+  }
+
   async runAgentContainer(spec: ContainerRunSpec): Promise<ContainerRunResult> {
     const bin = await this.getBin();
     const started = Date.now();

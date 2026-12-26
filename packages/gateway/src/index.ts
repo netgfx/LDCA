@@ -46,6 +46,11 @@ export {
   type MultiWorkspaceHooksOptions,
 } from "./hooks.js";
 export {
+  createAnthropicLlmProxyApp,
+  type BudgetCheckResult,
+  type LlmProxyOptions,
+} from "./llm-proxy.js";
+export {
   createCoreControlApp,
   createCoreHooksApp,
   createCoreBrokerApp,

@@ -1,0 +1,9 @@
+FROM docker.io/library/node:22-alpine
+
+RUN mkdir -p /relay && chown 1000:1000 /relay
+COPY relay.mjs /relay/relay.mjs
+RUN chmod 0555 /relay /relay/relay.mjs
+
+USER 1000:1000
+WORKDIR /relay
+CMD ["node", "/relay/relay.mjs"]

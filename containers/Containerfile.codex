@@ -1,0 +1,20 @@
+# Pinned Debian-slim image for isolated OpenAI Codex CLI agent sessions.
+# Build: podman build --build-arg CODEX_VERSION=latest -t localhost/ldca-codex:local -f containers/Containerfile.codex containers
+FROM docker.io/library/node:22-bookworm-slim
+
+ARG CODEX_VERSION=latest
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && npm install -g "@openai/codex@${CODEX_VERSION}" \
+  && mkdir -p /bootstrap /workspace /tmp/ldca-session \
+  && chown -R 1000:1000 /workspace /tmp/ldca-session
+
+COPY agent-bootstrap.mjs /bootstrap/agent-bootstrap.mjs
+COPY verify-html.mjs /bootstrap/verify-html.mjs
+RUN chmod 0555 /bootstrap /bootstrap/agent-bootstrap.mjs /bootstrap/verify-html.mjs
+
+USER 1000:1000
+WORKDIR /workspace
+CMD ["node", "/bootstrap/agent-bootstrap.mjs"]

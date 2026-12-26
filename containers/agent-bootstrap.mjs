@@ -1,8 +1,9 @@
 // Runs INSIDE the locked-down Podman agent container.
-// Zero raw API keys, zero host filesystem mounts, zero Podman socket access.
-// Communicates strictly through the host Hono gateway using LDCA_TASK_TOKEN.
+// Zero raw host provider API keys, zero host filesystem mounts, zero Podman socket access.
+// Communicates strictly through the host Hono broker (via ldca-relay) using LDCA_TASK_TOKEN.
 
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
 
@@ -20,13 +21,13 @@ const headers = {
   authorization: `Bearer ${token}`,
 };
 
-async function postEvent(source, kind, message, data) {
+async function postEvent(kind, message, data) {
   const res = await fetch(`${gatewayUrl}/broker/events`, {
     method: "POST",
     headers,
     body: JSON.stringify({
       ts: new Date().toISOString(),
-      source,
+      source: "agent",
       kind,
       message,
       ...(data ? { data } : {}),
@@ -46,14 +47,14 @@ async function checkEgress(url) {
   return { status: res.status, body: await res.json() };
 }
 
-async function uploadArtifact(filename, content, contentType) {
+async function uploadArtifactBytes(filename, buf, contentType) {
   const res = await fetch(`${gatewayUrl}/broker/artifact`, {
     method: "POST",
     headers,
     body: JSON.stringify({
       filename,
       contentType,
-      contentBase64: Buffer.from(content, "utf8").toString("base64"),
+      contentBase64: Buffer.from(buf).toString("base64"),
     }),
   });
   if (!res.ok) {
@@ -73,23 +74,23 @@ function escapeHtml(value) {
 function buildLdcaHtml(ctx) {
   const generatedAt = new Date().toISOString();
   const layers = [
-    ["Listeners & Hooks", "@ldca/triggers", "Reads inbox/*.task.json, webhooks, and schedules. Declarative YAML rules filter, dedupe, and emit normalized TaskEnvelopes without eval()."],
-    ["Wrapper & Gateway API", "@ldca/gateway", "Hono HTTP router backed by Node 22 built-in node:sqlite (WAL). Owns task leases, capability tokens, MCP broker endpoints, and egress audit checks."],
-    ["Egress Policy Gate", "/broker/egress-check", "Allowlists outbound hostnames per task and logs every allowed or blocked call. Mirrors Cloudflare Dynamic Workers globalOutbound: HttpGateway."],
-    ["Agent Adapters", "@ldca/agents", "Pluggable headless CLI registry supporting demo-builder, claude-code, gemini-cli, and codex-cli behind one interface."],
-    ["Sandbox Runtime", "@ldca/runtime", "Hardened Podman runner using execFile(), read-only rootfs, cap-drop=ALL, no-new-privileges, memory/CPU/PID caps, and isolated netavark bridge network."],
-    ["Shared Storage", "@ldca/storage", "Separates fast Podman named volumes (caches) from ephemeral /workspace tmpfs and per-task output bundles to avoid slow WSL2/9p bind mounts."],
+    ["Listeners & Hooks", "@ldca/triggers", "Reads .ldca-inbox/*.task.json, GitHub/GitLab webhooks, and schedules. Declarative YAML rules filter, dedupe, and emit normalized TaskEnvelopes without eval()."],
+    ["Wrapper & Gateway API", "@ldca/gateway", "Hono HTTP router backed by Node 22 built-in node:sqlite (WAL). Owns task leases, fencing, capability tokens, MCP broker endpoints, and egress audit checks."],
+    ["Egress Policy Gate", "ldca-relay + /broker", "Per-run internal network (DNS off) + relay CONNECT allowlist proxy. Mirrors Cloudflare Dynamic Workers globalOutbound."],
+    ["Agent Adapters", "@ldca/agents", "Pluggable headless CLI registry supporting demo-builder, claude-code, gemini-cli, and codex-cli with isolated session plans and stdin prompts."],
+    ["Sandbox Runtime", "@ldca/runtime", "Hardened Podman runner using execFile(), read-only rootfs, cap-drop=ALL, no-new-privileges, --init, memory/CPU/PID caps, and internal per-run networks."],
+    ["Shared Storage", "@ldca/storage", "Content-addressed disk blob store (<stateDir>/blobs/<wsId>/<sha256>) with sealed verification and namespaced output bundles."],
     ["Verifier Gate & Output", "@ldca/artifacts", "Second clean Podman container (--network=none) validates produced artifacts via stdin before writing manifest.json, events.jsonl, logs.txt, and summary.md."],
   ];
 
   const stackRows = [
     ["Language & Runtime", "TypeScript + Node.js 22 (ESM, tsx)", "Zero native build steps across Windows, macOS, and Linux"],
-    ["Gateway Framework", "Hono (@hono/node-server)", "Same router runs locally on Node and deploys unchanged to Cloudflare Workers"],
+    ["Gateway Framework", "Hono (@hono/node-server)", "Core routers contain zero Node built-ins for Cloudflare Workers parity"],
     ["Local Database", "node:sqlite (DatabaseSync, WAL)", "Maps cleanly to Durable Object SQLite / D1 in cloud mode"],
-    ["Schemas & Config", "Zod + YAML", "Single strict contract across trigger rules, tasks, events, and manifests"],
+    ["Schemas & Config", "Zod (.strict()) + YAML/JSON", "Daemon vs. workspace trust boundary with capability approval"],
     ["Local Sandbox", "Podman (Docker fallback)", "Rootless/WSL2/Hypervisor support via execFile() argument arrays"],
-    ["Future Cloud Control", "Cloudflare Dynamic Workers", "env.LOADER.get(hash) for rules/Code Mode + @cloudflare/dynamic-workflows"],
-    ["Future Cloud Heavy Runs", "Cloudflare Sandboxes / Containers", "Linux microVMs for full CLI agents when scaling beyond local hardware"],
+    ["Future Cloud Control", "Cloudflare Dynamic Workers", "env.LOADER.get() for user code + globalOutbound"],
+    ["Future Cloud Heavy Runs", "Cloudflare Sandboxes / Containers", "Linux microVMs for full CLI agents at cloud scale"],
   ];
 
   const layerHtml = layers
@@ -157,40 +158,34 @@ function buildLdcaHtml(ctx) {
       <p class="meta">taskId: ${escapeHtml(ctx.id)} | agent: ${escapeHtml(ctx.agent)} | generated: ${escapeHtml(generatedAt)}</p>
       <p class="meta">${escapeHtml(configMeta)}</p>
     </header>
-
     <section>
       <h2>Original Task Prompt</h2>
       <p>${escapeHtml(ctx.prompt)}</p>
     </section>
-
     <section>
-      <h2>Architecture Layers (Sketch-to-Code)</h2>
+      <h2>Architecture Layers</h2>
       <div class="grid">
         ${layerHtml}
       </div>
     </section>
-
     <section>
       <h2>Technology Stack</h2>
       <table>
-        <thead>
-          <tr><th>Layer</th><th>Choice</th><th>Why it fits LDCA</th></tr>
-        </thead>
+        <thead><tr><th>Layer</th><th>Choice</th><th>Why it fits LDCA</th></tr></thead>
         <tbody>
           ${stackHtml}
         </tbody>
       </table>
     </section>
-
     <section>
-      <h2>Local Setup Commands</h2>
+      <h2>Local Commands</h2>
       <pre><code>pnpm install
 pnpm doctor
 pnpm build-image
-pnpm run-once</code></pre>
-      <div class="note">
-        <strong>Future Cloudflare Migration:</strong> Control-plane trigger predicates, tool orchestration (Code Mode), and egress interception map straight to <strong>Dynamic Workers</strong> (<code>env.LOADER.get()</code> + <code>globalOutbound</code>), while full CLI agent runs map to Cloudflare Sandboxes / Containers or self-hosted Podman workers.
-      </div>
+pnpm ldca init &lt;repo&gt;
+pnpm ldca attach &lt;repo&gt; --output &lt;out&gt;
+pnpm ldca up</code></pre>
+      <div class="note"><strong>Future Cloudflare Migration:</strong> Core Hono routers, webhook HMAC verification, and trigger matching contain zero Node built-ins and map cleanly to Workers, Dynamic Workers (<code>env.LOADER.get()</code>), Durable Objects, R2, and Cloud Sandboxes.</div>
     </section>
   </main>
 </body>
@@ -198,17 +193,74 @@ pnpm run-once</code></pre>
 `;
 }
 
-function runExternalCli(cmd, args) {
+function runCommand(cmd, args, opts = {}) {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd || "/workspace",
+      env: { ...process.env, ...(opts.env || {}) },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     child.stdout.on("data", (d) => process.stdout.write(d));
     child.stderr.on("data", (d) => process.stderr.write(d));
+    child.stdin.on("error", () => {});
+    if (opts.stdin !== undefined) {
+      child.stdin.write(opts.stdin);
+    }
+    child.stdin.end();
     child.on("error", (err) => {
       console.error(`[bootstrap] Could not launch ${cmd}: ${err.message}`);
       resolve(127);
     });
     child.on("close", (code) => resolve(code ?? 1));
   });
+}
+
+async function prepareSession(plan) {
+  await mkdir("/tmp/ldca-session/home", { recursive: true });
+  await mkdir("/tmp/ldca-session/claude", { recursive: true });
+  await mkdir("/tmp/ldca-session/codex", { recursive: true });
+  if (plan?.filesToWrite && Array.isArray(plan.filesToWrite)) {
+    for (const file of plan.filesToWrite) {
+      await mkdir(path.dirname(file.path), { recursive: true });
+      await writeFile(file.path, file.content, "utf8");
+      if (file.mode) {
+        await chmod(file.path, file.mode).catch(() => {});
+      }
+    }
+  }
+}
+
+async function uploadRepoChangesIfAny(repoDir, requiredFile) {
+  if (!existsSync(path.join(repoDir, ".git"))) return;
+  const bundleOut = "/tmp/ldca-session/result.bundle";
+  const diffOut = "/tmp/ldca-session/patch.diff";
+
+  const statusCode = await runCommand("git", ["status", "--porcelain"], { cwd: repoDir });
+  if (statusCode === 0) {
+    const diffCode = await runCommand("git", ["diff", "--output", diffOut], { cwd: repoDir });
+    if (diffCode === 0 && existsSync(diffOut)) {
+      const diffBuf = await readFile(diffOut);
+      if (diffBuf.byteLength > 0) {
+        await uploadArtifactBytes("patch.diff", diffBuf, "text/x-diff; charset=utf-8");
+        await postEvent("tool_result", `Uploaded patch.diff (${diffBuf.byteLength} bytes)`);
+      }
+    }
+  }
+
+  const bundleCode = await runCommand("git", ["bundle", "create", bundleOut, "HEAD"], { cwd: repoDir });
+  if (bundleCode === 0 && existsSync(bundleOut)) {
+    const buf = await readFile(bundleOut);
+    await uploadArtifactBytes("result.bundle", buf, "application/octet-stream");
+    await postEvent("tool_result", `Uploaded result.bundle (${buf.byteLength} bytes)`);
+  }
+
+  if (requiredFile) {
+    const candidate = path.join(repoDir, requiredFile);
+    if (existsSync(candidate)) {
+      const buf = await readFile(candidate);
+      await uploadArtifactBytes(requiredFile, buf, "application/octet-stream");
+    }
+  }
 }
 
 async function main() {
@@ -218,11 +270,10 @@ async function main() {
     throw new Error(`Failed to fetch broker context: ${ctxRes.status}`);
   }
   const ctx = await ctxRes.json();
-
   const agentCfg = ctx.agentConfig || {};
   const adapter = agentCfg.adapter || agentMode;
 
-  await postEvent("agent", "info", `Container fetched context for "${ctx.title}"`, {
+  await postEvent("info", `Container fetched context for "${ctx.title}"`, {
     nodeVersion: process.version,
     agentMode: adapter,
     agentProfile: ctx.agentProfile || ctx.agent,
@@ -235,47 +286,74 @@ async function main() {
     workspace: "/workspace",
   });
 
-  // Live egress policy demonstration: one allowed host, one blocked host.
-  const allowedCheck = await checkEgress("https://api.anthropic.com/v1/messages");
-  const blockedCheck = await checkEgress("https://untrusted.example.com/exfil");
-  console.log(`[bootstrap] Egress check allowed=${allowedCheck.status} blocked=${blockedCheck.status}`);
-
   if (adapter === "demo-builder") {
+    const allowedCheck = await checkEgress("https://api.anthropic.com/v1/messages");
+    const blockedCheck = await checkEgress("https://untrusted.example.com/exfil");
+    console.log(`[bootstrap] Egress check allowed=${allowedCheck.status} blocked=${blockedCheck.status}`);
+
     const outFile = ctx.verify?.requiredFile || "ldca-stack-overview.html";
-    await postEvent("agent", "tool_call", `Generating ${outFile} inside /workspace`, {
+    await postEvent("tool_call", `Generating ${outFile} inside /workspace`, {
       tool: "write_html",
       outFile,
     });
     const html = buildLdcaHtml(ctx);
     await writeFile(path.join("/workspace", outFile), html, "utf8");
-    const uploaded = await uploadArtifact(outFile, html, "text/html; charset=utf-8");
-    await postEvent("agent", "tool_result", `Uploaded ${uploaded.filename} (${uploaded.bytes} bytes)`, {
+    const uploaded = await uploadArtifactBytes(outFile, Buffer.from(html, "utf8"), "text/html; charset=utf-8");
+    await postEvent("tool_result", `Uploaded ${uploaded.filename} (${uploaded.bytes} bytes)`, {
       sha256: uploaded.sha256,
     });
-    await postEvent("agent", "exit", "demo-builder completed with exit code 0", { exitCode: 0 });
+    await postEvent("exit", "demo-builder completed with exit code 0", { exitCode: 0 });
     return;
   }
 
-  // Real external CLI adapters — prefer host-resolved cliCommand (includes model, effort, guardrails/skills, extraArgs).
-  let code = 127;
-  if (Array.isArray(ctx.cliCommand) && ctx.cliCommand.length > 0) {
-    const [cmd, ...args] = ctx.cliCommand;
-    code = await runExternalCli(cmd, args);
-  } else if (adapter === "claude-code") {
-    code = await runExternalCli("claude", ["-p", ctx.prompt, "--output-format", "stream-json", "--verbose"]);
-  } else if (adapter === "gemini-cli") {
-    code = await runExternalCli("gemini", ["-p", ctx.prompt, "--output-format", "stream-json"]);
-  } else if (adapter === "codex-cli") {
-    code = await runExternalCli("codex", ["exec", "--json", ctx.prompt]);
+  // Real external CLI adapters: isolated session files + optional repo bundle clone + stdin prompt.
+  const plan = ctx.sessionPlan;
+  await prepareSession(plan);
+
+  let workDir = "/workspace";
+  if (ctx.repoBundleBase64) {
+    const inBundle = "/tmp/ldca-session/in.bundle";
+    await writeFile(inBundle, Buffer.from(ctx.repoBundleBase64, "base64"));
+    const repoDir = "/workspace/repo";
+    const cloneCode = await runCommand("git", ["clone", inBundle, repoDir], { cwd: "/workspace" });
+    if (cloneCode === 0) {
+      workDir = repoDir;
+      await postEvent("info", "Cloned repository bundle into /workspace/repo");
+    }
   }
-  await postEvent("agent", "exit", `Agent ${adapter} exited with code ${code}`, { exitCode: code });
+
+  let code = 127;
+  if (plan?.cliCommand && Array.isArray(plan.cliCommand) && plan.cliCommand.length > 0) {
+    const [cmd, ...args] = plan.cliCommand;
+    code = await runCommand(cmd, args, {
+      cwd: workDir,
+      env: plan.env || {},
+      stdin: plan.stdinPrompt ?? ctx.prompt,
+    });
+  } else if (Array.isArray(ctx.cliCommand) && ctx.cliCommand.length > 0) {
+    const [cmd, ...args] = ctx.cliCommand;
+    code = await runCommand(cmd, args, { cwd: workDir });
+  }
+
+  // Always upload repo changes and/or required artifact before exiting.
+  try {
+    await uploadRepoChangesIfAny(workDir, ctx.verify?.requiredFile);
+    if (ctx.verify?.requiredFile && existsSync(path.join("/workspace", ctx.verify.requiredFile))) {
+      const buf = await readFile(path.join("/workspace", ctx.verify.requiredFile));
+      await uploadArtifactBytes(ctx.verify.requiredFile, buf, "application/octet-stream");
+    }
+  } catch (err) {
+    await postEvent("error", `Artifact upload error: ${err.message}`);
+  }
+
+  await postEvent("exit", `Agent ${adapter} exited with code ${code}`, { exitCode: code });
   process.exit(code);
 }
 
 main().catch(async (err) => {
   console.error("[bootstrap] Error:", err.message);
   try {
-    await postEvent("agent", "error", err.message);
+    await postEvent("error", err.message);
   } catch {
     // ignore secondary error
   }
