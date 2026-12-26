@@ -32,6 +32,20 @@ export {
   type GatewayAppOptions,
 } from "./app.js";
 export {
+  PayloadTooLargeError,
+  constantTimeEqualStr,
+  hmacSha256Hex,
+  readBodyWithLimit,
+  sha256BytesHex,
+  verifyHookSignature,
+  type HookVerifierKind,
+  type VerifyHookResult,
+} from "./signatures.js";
+export {
+  createMultiWorkspaceHooksApp,
+  type MultiWorkspaceHooksOptions,
+} from "./hooks.js";
+export {
   createCoreControlApp,
   createCoreHooksApp,
   createCoreBrokerApp,

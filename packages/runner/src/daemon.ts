@@ -9,7 +9,9 @@ import type {
   WorkspaceRecord,
 } from "@ldca/contracts";
 import {
+  AuthSessionManager,
   createDaemonControlApp,
+  createMultiWorkspaceHooksApp,
   FactoryDatabase,
   loadOrCreateControlToken,
   startGatewayServer,
@@ -112,18 +114,25 @@ export class LdcaDaemon {
   private dispatchTimer: NodeJS.Timeout | null = null;
   private stopping = false;
   private controlPort: number | null = null;
+  private hooksPort: number | null = null;
   private inFlightTasks: Promise<void>[] = [];
+  private readonly authManager: AuthSessionManager;
 
   constructor(private readonly opts: DaemonOptions) {
     this.scheduler = new WfqScheduler(opts.db);
     this.scanner = new InboxScanner(opts.stabilityMs ?? 500);
     this.visualSemaphore = new Semaphore(opts.daemon.config.concurrency.maxVisual);
     this.controlToken = loadOrCreateControlToken(opts.daemon.ldcaHome);
+    this.authManager = new AuthSessionManager(opts.db, opts.daemon.ldcaHome);
     this.log = opts.onLog ?? ((m) => console.log(`[daemon] ${m}`));
   }
 
   get activeControlPort(): number | null {
     return this.controlPort;
+  }
+
+  get activeHooksPort(): number | null {
+    return this.hooksPort;
   }
 
   getConfigSnapshot(workspaceId: string, configHash: string): ResolvedWorkspaceConfig | null {
@@ -380,10 +389,41 @@ export class LdcaDaemon {
     await this.refreshWorkspaceRegistry();
 
     if (this.opts.enableHttp !== false) {
-      const { controlHost, controlPort } = this.opts.daemon.config.gateway;
+      const { controlHost, controlPort, hooksHost, hooksPort } = this.opts.daemon.config.gateway;
       const srv = await startGatewayServer(this.buildControlApp(), controlHost, controlPort);
       this.controlPort = srv.port;
       this.servers.push(srv);
+
+      const hooksApp = createMultiWorkspaceHooksApp({
+        registry: this.opts.db.registry,
+        forWorkspace: (wsId) => this.opts.db.forWorkspace(wsId),
+        resolveWorkspaceConfig: async (wsId, hash) =>
+          hash ? this.getConfigSnapshot(wsId, hash) : this.loadedConfigs.get(wsId) ?? null,
+        getHookSecret: async (wsId, hookId) => {
+          const res = await this.authManager.getValidToken(
+            {
+              name: `hook:${hookId}`,
+              enabled: true,
+              mode: "gateway",
+              transport: "http",
+              headers: {},
+              args: [],
+              env: {},
+              allowedTools: [],
+              auth: { strategy: "bearer", refreshSkewSec: 0 },
+            },
+            Date.now(),
+            wsId
+          );
+          return res?.ok ? res.token : null;
+        },
+        isDraining: () => this.stopping,
+        onAccepted: () => queueMicrotask(() => this.dispatchTick()),
+      });
+      const hooksSrv = await startGatewayServer(hooksApp, hooksHost, hooksPort);
+      this.hooksPort = hooksSrv.port;
+      this.servers.push(hooksSrv);
+
       writeFileSync(
         path.join(this.opts.daemon.ldcaHome, "daemon.port"),
         `${srv.port}\n`,
@@ -392,6 +432,7 @@ export class LdcaDaemon {
       this.log(
         `Daemon control API: http://${controlHost}:${srv.port} (token in ${path.join(this.opts.daemon.ldcaHome, "control.token")})`
       );
+      this.log(`Daemon hooks API:   http://${hooksHost}:${hooksSrv.port}/w/:workspaceId/hooks/:hookId`);
     }
 
     const pollMs = this.opts.pollIntervalMs ?? 10_000;

@@ -521,6 +521,21 @@ export function createCoreBrokerApp(
   return app;
 }
 
+export {
+  PayloadTooLargeError,
+  constantTimeEqualStr,
+  hmacSha256Hex,
+  readBodyWithLimit,
+  sha256BytesHex,
+  verifyHookSignature,
+  type HookVerifierKind,
+  type VerifyHookResult,
+} from "./signatures.js";
+export {
+  createMultiWorkspaceHooksApp,
+  type MultiWorkspaceHooksOptions,
+} from "./hooks.js";
+
 export function createCoreGatewayApp(
   store: WorkspaceStore,
   criteria: CoreTriggerEvaluator,

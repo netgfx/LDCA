@@ -298,7 +298,9 @@ export function buildEnvelopeForRule(params: {
       ? event.payload.title.trim()
       : typeof getByPath(event.payload, "issue.title") === "string"
         ? String(getByPath(event.payload, "issue.title")).trim()
-        : `Task from ${event.source}`;
+        : typeof getByPath(event.payload, "object_attributes.title") === "string"
+          ? String(getByPath(event.payload, "object_attributes.title")).trim()
+          : `Task from ${event.source}`;
 
   const prompt = rule.promptTemplate
     ? renderPromptTemplate(rule.promptTemplate, event.payload).trim() || `Handle event ${event.id}`
