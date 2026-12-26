@@ -11,6 +11,7 @@ import {
   startDaemonProcess,
 } from "./daemon-client.js";
 import { listDirectories, pickFolderNative } from "./folder-picker.js";
+import { mountLaunchRoutes } from "./launch-routes.js";
 import { mountWizardRoutes } from "./wizard-routes.js";
 
 export interface UiRouteContext {
@@ -18,6 +19,7 @@ export interface UiRouteContext {
   repoRoot: string;
   csrfToken: string;
   allowNativePicker: boolean;
+  hooksBaseUrlOverride?: string;
 }
 
 interface WorkspaceSummary extends WorkspaceRecord {
@@ -382,4 +384,5 @@ export function mountUiRoutes(app: Hono, ctx: UiRouteContext) {
   });
 
   mountWizardRoutes(app, ctx.ldcaHome);
+  mountLaunchRoutes(app, ctx.ldcaHome, { hooksBaseUrlOverride: ctx.hooksBaseUrlOverride });
 }

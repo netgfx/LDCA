@@ -226,6 +226,31 @@ export interface AuthSessionMeta {
   expiresAt: string | null;
 }
 
+export interface LaunchContext {
+  workspace: WorkspaceSummary;
+  daemonRunning: boolean;
+  hooksBaseUrl: string;
+  inboxDir: string;
+  defaults: WizardContext["defaults"];
+  agents: string[];
+  allowedInboxAgents: string[] | null;
+  builtInLabelPriorities: Record<string, number>;
+  daemonLabelPriorities: Record<string, number>;
+  workspaceLabelPriorities: Record<string, number>;
+  hooks: Record<string, { source: string; verifier: string; maxBodyBytes: number }>;
+  hookSecrets: Record<string, { present: boolean; expiresAt: string | null }>;
+  rules: Array<{
+    id: string;
+    enabled: boolean;
+    source: string;
+    match: Record<string, unknown>;
+    cooldownMs: number;
+    priority: number;
+    defaultAgent: string;
+    approvalRequired: boolean;
+  }>;
+}
+
 export const api = {
   getDaemon: () => apiFetch<{ daemon: DaemonInfo; runtimeProbe: RuntimeProbeInfo }>("/api/daemon"),
   startDaemon: () => apiFetch<{ started: boolean; status: DaemonInfo; error?: string }>("/api/daemon/start", { method: "POST" }),
@@ -294,4 +319,54 @@ export const api = {
     apiFetch<{ ok: boolean; removed: boolean }>("/api/auth/token", { method: "DELETE", body: JSON.stringify(body) }),
   grantSharedMcp: (body: { mcpName: string; workspaceId: string }) =>
     apiFetch<{ ok: boolean }>("/api/auth/grant", { method: "POST", body: JSON.stringify(body) }),
+  getLaunchContext: (workspaceId: string) =>
+    apiFetch<LaunchContext>(`/api/workspaces/${encodeURIComponent(workspaceId)}/launch-context`),
+  queueTask: (
+    workspaceId: string,
+    body: {
+      title: string;
+      prompt: string;
+      agent: string;
+      labels: string[];
+      priority?: number;
+      verify: { kind: "html-artifact" | "none"; requiredFile: string; requiredTerms: string[]; visual: boolean };
+      approvalRequired: boolean;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; filename: string; filePath: string; priority: number; daemonRunning: boolean }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/queue-task`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  configureHook: (
+    workspaceId: string,
+    body: {
+      provider: "github" | "gitlab" | "generic";
+      hookId: string;
+      label: string;
+      cooldownMs: number;
+      defaultAgent: string;
+      approvalRequired: boolean;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; hookId: string; ruleId: string; hooks: LaunchContext["hooks"] }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/configure-hook`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  saveHookSecret: (workspaceId: string, body: { hookId: string; secret: string }) =>
+    apiFetch<{ ok: boolean; hookId: string; version: number; expiresAt: string | null }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/hook-secret`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  testHook: (workspaceId: string, body: { hookId: string; label: string }) =>
+    apiFetch<{
+      ok: boolean;
+      status: number;
+      verifier: string;
+      targetUrl: string;
+      response?: unknown;
+      error?: string;
+    }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/test-hook`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

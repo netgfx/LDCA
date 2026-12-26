@@ -79,6 +79,7 @@ export interface CreateUiBffOptions {
   distDir?: string;
   expectedPort?: number;
   allowNativePicker?: boolean;
+  hooksBaseUrlOverride?: string;
 }
 
 export function createUiBffApp(opts: CreateUiBffOptions = {}) {
@@ -144,6 +145,7 @@ export function createUiBffApp(opts: CreateUiBffOptions = {}) {
     repoRoot,
     csrfToken,
     allowNativePicker: opts.allowNativePicker ?? true,
+    hooksBaseUrlOverride: opts.hooksBaseUrlOverride,
   });
 
   // Static SPA serving with strict distDir containment.

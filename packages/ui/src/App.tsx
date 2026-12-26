@@ -22,9 +22,10 @@ import {
   type WorkspaceSummary,
 } from "./api";
 import { FolderPickerModal } from "./components/FolderPickerModal";
+import { LaunchView } from "./components/LaunchView";
 import { WizardView } from "./components/WizardView";
 
-type NavTab = "dashboard" | "wizard" | "runs" | "settings";
+type NavTab = "dashboard" | "wizard" | "launch" | "runs" | "settings";
 
 function shortId(id: string): string {
   const raw = id.replace(/^ws_/, "");
@@ -74,6 +75,8 @@ export function App() {
   const [showFolderTest, setShowFolderTest] = useState(false);
   const [lastPickedFolder, setLastPickedFolder] = useState<string | null>(null);
   const [wizardEditWs, setWizardEditWs] = useState<WorkspaceSummary | null>(null);
+  const [launchWs, setLaunchWs] = useState<WorkspaceSummary | null>(null);
+  const [launchInitialTab, setLaunchInitialTab] = useState<"task" | "webhooks">("task");
 
   const [detachTarget, setDetachTarget] = useState<WorkspaceSummary | null>(null);
   const [detachCancelRunning, setDetachCancelRunning] = useState(false);
@@ -499,6 +502,18 @@ export function App() {
                             )}
                             <button
                               type="button"
+                              className="btn btn-primary px-2 py-1 text-xs"
+                              disabled={busyAction !== null || !ws.inputDir}
+                              onClick={() => {
+                                setLaunchWs(ws);
+                                setLaunchInitialTab("task");
+                                setTab("launch");
+                              }}
+                            >
+                              <Play size={11} /> Start / Hooks
+                            </button>
+                            <button
+                              type="button"
                               className="btn px-2 py-1 text-xs"
                               disabled={busyAction !== null || !ws.inputDir}
                               onClick={() => {
@@ -595,15 +610,30 @@ export function App() {
       ) : tab === "wizard" ? (
         <WizardView
           editWorkspace={wizardEditWs}
-          onFinished={async (ws) => {
+          onFinished={async (ws, openLaunch) => {
             setWizardEditWs(null);
-            setBannerInfo(`Workspace "${ws.slug}" saved and attached.`);
-            setTab("dashboard");
             await refresh();
+            if (openLaunch) {
+              setLaunchWs(ws);
+              setLaunchInitialTab(openLaunch);
+              setTab("launch");
+            } else {
+              setBannerInfo(`Workspace "${ws.slug}" saved and attached.`);
+              setTab("dashboard");
+            }
           }}
           onCancel={() => {
             setWizardEditWs(null);
             setTab("dashboard");
+          }}
+        />
+      ) : tab === "launch" && launchWs ? (
+        <LaunchView
+          workspace={launchWs}
+          initialTab={launchInitialTab}
+          onBack={async () => {
+            setTab("dashboard");
+            await refresh();
           }}
         />
       ) : (

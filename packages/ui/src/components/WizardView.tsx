@@ -61,7 +61,7 @@ interface RuleDraft {
 
 interface WizardViewProps {
   editWorkspace?: WorkspaceSummary | null;
-  onFinished: (workspace: WorkspaceSummary) => void;
+  onFinished: (workspace: WorkspaceSummary, openLaunch?: "task" | "webhooks") => void;
   onCancel: () => void;
 }
 
@@ -652,8 +652,22 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
             <strong className="font-mono-tech">{appliedResult.sharedMcpRefs.join(", ")}</strong>
           </div>
         )}
-        <div className="flex gap-2">
-          <button type="button" className="btn btn-primary" onClick={() => onFinished(appliedResult.workspace)}>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onFinished(appliedResult.workspace, "task")}
+          >
+            Start a Task →
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => onFinished(appliedResult.workspace, "webhooks")}
+          >
+            Connect GitHub / GitLab Webhooks →
+          </button>
+          <button type="button" className="btn" onClick={() => onFinished(appliedResult.workspace)}>
             Back to Dashboard
           </button>
         </div>
