@@ -318,7 +318,7 @@ test("AuthSessionManager encrypts tokens, reuses until expiry, refreshes OAuth, 
         refreshToken: "initial-refresh-tok",
         nowMs: t0,
       });
-      const stored = db.getAuthSession("mcp:github")!;
+      const stored = db.getAuthSession("shared", "github")!;
       assert.ok(!stored.secretEnc.includes("initial-secret-tok"));
 
       const reused = await auth.getValidToken(githubMcp, t0 + 30_000);
@@ -413,7 +413,7 @@ test("AuthSessionManager encrypts tokens, reuses until expiry, refreshes OAuth, 
         body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "list_issues" } }),
       });
       assert.equal(unauthCall.status, 401);
-      assert.equal(db.getAuthSession("mcp:github"), null);
+      assert.equal(db.getAuthSession("shared", "github"), null);
 
       const missingCall = await app.request("/broker/mcp/github", {
         method: "POST",

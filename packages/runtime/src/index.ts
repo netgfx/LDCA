@@ -10,6 +10,7 @@ import type {
 } from "@ldca/contracts";
 
 const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 interface ExecResult {
   exitCode: number;
@@ -21,29 +22,71 @@ interface ExecResult {
 function runBinary(
   bin: string,
   args: string[],
-  opts: { stdin?: string; timeoutMs?: number } = {}
+  opts: {
+    stdin?: string;
+    timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
+    onTimeout?: () => Promise<void> | void;
+  } = {}
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(opts.env ? { env: opts.env } : {}),
+    });
     let stdout = "";
     let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let settled = false;
+
+    const append = (target: "stdout" | "stderr", chunk: string) => {
+      if (target === "stdout") {
+        if (stdout.length >= MAX_OUTPUT_BYTES) {
+          if (!stdoutTruncated) {
+            stdoutTruncated = true;
+            stdout += "\n[ldca] stdout truncated at 4 MiB\n";
+          }
+          return;
+        }
+        stdout += chunk.slice(0, MAX_OUTPUT_BYTES - stdout.length);
+      } else {
+        if (stderr.length >= MAX_OUTPUT_BYTES) {
+          if (!stderrTruncated) {
+            stderrTruncated = true;
+            stderr += "\n[ldca] stderr truncated at 4 MiB\n";
+          }
+          return;
+        }
+        stderr += chunk.slice(0, MAX_OUTPUT_BYTES - stderr.length);
+      }
+    };
 
     const timer =
       opts.timeoutMs && opts.timeoutMs > 0
-        ? setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              child.kill("SIGKILL");
-              resolve({ exitCode: 124, stdout, stderr: `${stderr}\n[ldca] timed out after ${opts.timeoutMs}ms` });
+        ? setTimeout(async () => {
+            if (settled) return;
+            settled = true;
+            child.kill("SIGKILL");
+            try {
+              await opts.onTimeout?.();
+            } catch {
+              // ignore cleanup errors on timeout
             }
+            resolve({
+              exitCode: 124,
+              stdout,
+              stderr: `${stderr}\n[ldca] timed out after ${opts.timeoutMs}ms`,
+            });
           }, opts.timeoutMs)
         : undefined;
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => (stdout += chunk));
-    child.stderr.on("data", (chunk: string) => (stderr += chunk));
+    child.stdout.on("data", (chunk: string) => append("stdout", chunk));
+    child.stderr.on("data", (chunk: string) => append("stderr", chunk));
+    // Guard against EPIPE if a container/verifier exits before consuming stdin (B13).
+    child.stdin.on("error", () => {});
 
     child.on("error", (err) => {
       if (settled) return;
@@ -184,14 +227,20 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
+  async killContainer(name: string): Promise<void> {
+    const bin = await this.getBin();
+    await runBinary(bin, ["rm", "-f", name], { timeoutMs: 10_000 });
+  }
+
   async runAgentContainer(spec: ContainerRunSpec): Promise<ContainerRunResult> {
     const bin = await this.getBin();
     const started = Date.now();
+    const containerName = `ldca-agent-${spec.task.id}`;
     const args: string[] = [
       "run",
       "--rm",
       "--name",
-      `ldca-agent-${spec.task.id}`,
+      containerName,
       "--read-only",
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
@@ -207,8 +256,6 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       String(spec.task.sandbox.pidsLimit),
       "--network",
       spec.network,
-      "--mount",
-      `type=volume,source=${spec.cacheVolume},target=/cache`,
     ];
 
     // Cross-platform host gateway resolution
@@ -227,12 +274,12 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
-    // Ephemeral task-scoped credentials ONLY — zero raw provider API keys
+    // Inherit LDCA_TASK_TOKEN from spawn env so the token value never appears in host process args.
     args.push(
       "-e",
       `LDCA_GATEWAY_URL=${spec.gatewayUrl}`,
       "-e",
-      `LDCA_TASK_TOKEN=${spec.taskToken}`,
+      "LDCA_TASK_TOKEN",
       "-e",
       `LDCA_AGENT_MODE=${spec.env?.LDCA_AGENT_MODE ?? spec.task.agent}`,
       spec.image,
@@ -242,6 +289,9 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
 
     const res = await runBinary(bin, args, {
       timeoutMs: spec.task.sandbox.timeoutSec * 1000,
+      env: { ...process.env, LDCA_TASK_TOKEN: spec.taskToken },
+      // Force-remove the container on timeout so it cannot keep running detached (B5).
+      onTimeout: () => this.killContainer(containerName),
     });
     return {
       exitCode: res.exitCode,
@@ -268,12 +318,13 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       content: params.artifactContent,
     });
 
+    const containerName = `ldca-verify-${params.task.id}`;
     const args = [
       "run",
       "--rm",
       "-i",
       "--name",
-      `ldca-verify-${params.task.id}`,
+      containerName,
       "--network=none",
       "--read-only",
       "--cap-drop=ALL",
@@ -289,7 +340,11 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       "/bootstrap/verify-html.mjs",
     ];
 
-    const res = await runBinary(bin, args, { stdin: payload, timeoutMs: 30_000 });
+    const res = await runBinary(bin, args, {
+      stdin: payload,
+      timeoutMs: 30_000,
+      onTimeout: () => this.killContainer(containerName),
+    });
     const durationMs = Date.now() - started;
 
     try {

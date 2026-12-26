@@ -85,7 +85,12 @@ const ADAPTERS: Record<AgentId, AgentAdapter> = {
     requiresApiKey: true,
     buildContainerEnv: (_task, profile) => buildProfileEnv("gemini-cli", profile),
     buildCliCommand: (task: TaskEnvelope, profile?: ResolvedAgentProfile) => {
-      const cmd = ["gemini", "-p", task.prompt, "--output-format", "stream-json"];
+      // Never silently drop system prompt, guardrails, or skills (B10).
+      const composed = buildComposedSystemPrompt(profile);
+      const effectivePrompt = composed
+        ? `[SYSTEM INSTRUCTIONS & GUARDRAILS]\n${composed}\n\n[TASK]\n${task.prompt}`
+        : task.prompt;
+      const cmd = ["gemini", "-p", effectivePrompt, "--output-format", "stream-json"];
       if (profile?.model) cmd.push("-m", profile.model);
       if (profile?.extraArgs?.length) cmd.push(...profile.extraArgs);
       return cmd;
@@ -97,13 +102,23 @@ const ADAPTERS: Record<AgentId, AgentAdapter> = {
     requiresApiKey: true,
     buildContainerEnv: (_task, profile) => buildProfileEnv("codex-cli", profile),
     buildCliCommand: (task: TaskEnvelope, profile?: ResolvedAgentProfile) => {
+      if (profile?.thinkingEffort === "max") {
+        throw new Error(
+          `Agent "${profile.name}" uses adapter "codex-cli" which does not support thinkingEffort="max" (use none, low, medium, or high).`
+        );
+      }
+      // Never silently drop system prompt, guardrails, or skills (B10).
+      const composed = buildComposedSystemPrompt(profile);
+      const effectivePrompt = composed
+        ? `[SYSTEM INSTRUCTIONS & GUARDRAILS]\n${composed}\n\n[TASK]\n${task.prompt}`
+        : task.prompt;
       const cmd = ["codex", "exec", "--json"];
       if (profile?.model) cmd.push("-m", profile.model);
       if (profile?.thinkingEffort && profile.thinkingEffort !== "none") {
         cmd.push("-c", `model_reasoning_effort=${profile.thinkingEffort}`);
       }
       if (profile?.extraArgs?.length) cmd.push(...profile.extraArgs);
-      cmd.push(task.prompt);
+      cmd.push(effectivePrompt);
       return cmd;
     },
   },

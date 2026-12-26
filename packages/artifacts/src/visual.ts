@@ -171,8 +171,24 @@ export async function runVisualValidation(params: {
   const screenshots: string[] = [];
 
   try {
+    const allowedOrigin = new URL(server.url).origin;
     const context = await browser.newContext({ viewport: desktopViewport });
     const page = await context.newPage();
+    // Block all origins outside the ephemeral static server so agent HTML cannot probe localhost or exfiltrate (B12).
+    await page.route("**/*", (route) => {
+      const url = route.request().url();
+      if (url.startsWith("data:") || url === "about:blank") {
+        return route.continue();
+      }
+      try {
+        if (new URL(url).origin === allowedOrigin) {
+          return route.continue();
+        }
+      } catch {
+        // invalid URL -> abort below
+      }
+      return route.abort();
+    });
     page.on("console", (msg) => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });

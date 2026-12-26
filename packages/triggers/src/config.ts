@@ -22,6 +22,7 @@ import {
 import { z } from "zod";
 
 const MAX_RESOURCE_BYTES = 256 * 1024;
+const MAX_TOTAL_RESOURCE_BYTES = 1024 * 1024;
 const RESOURCE_EXTENSIONS = new Set([".md", ".txt", ".yaml", ".yml", ".json"]);
 
 const RulesFileSchema = z.object({
@@ -123,10 +124,17 @@ export async function loadResourceRefs(
 function dedupeResources(lists: ResolvedResource[][]): ResolvedResource[] {
   const seen = new Set<string>();
   const out: ResolvedResource[] = [];
+  let totalBytes = 0;
   for (const list of lists) {
     for (const item of list) {
       const key = path.resolve(item.path).toLowerCase();
       if (seen.has(key)) continue;
+      totalBytes += Buffer.byteLength(item.content, "utf8");
+      if (totalBytes > MAX_TOTAL_RESOURCE_BYTES) {
+        throw new Error(
+          `Combined guardrail/skill resources exceed ${MAX_TOTAL_RESOURCE_BYTES} bytes`
+        );
+      }
       seen.add(key);
       out.push(item);
     }
@@ -359,6 +367,16 @@ export async function loadFactoryConfig(
   validateAgentReference(cfg.defaults.agent, agents, "defaults.agent");
   for (const rule of rules) {
     validateAgentReference(rule.defaultAgent, agents, `rules[${rule.id}].defaultAgent`);
+    if (rule.allowedAgents) {
+      for (const a of rule.allowedAgents) {
+        validateAgentReference(a, agents, `rules[${rule.id}].allowedAgents`);
+      }
+    }
+  }
+
+  const normalizedLabelPriorities: Record<string, number> = {};
+  for (const [k, v] of Object.entries(cfg.labelPriorities)) {
+    normalizedLabelPriorities[k.trim().toLowerCase()] = v;
   }
 
   return {
@@ -369,6 +387,7 @@ export async function loadFactoryConfig(
     runtime: cfg.runtime,
     paths: cfg.paths,
     defaults: cfg.defaults,
+    labelPriorities: normalizedLabelPriorities,
     visual: cfg.visual,
     agents,
     guardrails: globalGuardrails,
@@ -425,6 +444,7 @@ export function redactFactoryConfig(config: ResolvedFactoryConfig) {
     runtime: config.runtime,
     paths: config.paths,
     defaults: config.defaults,
+    labelPriorities: config.labelPriorities,
     visual: config.visual,
     agents: Object.fromEntries(
       Object.entries(config.agents).map(([k, v]) => [

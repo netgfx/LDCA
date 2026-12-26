@@ -178,9 +178,71 @@ export const VerifyConfigSchema = z.object({
 });
 export type VerifyConfig = z.infer<typeof VerifyConfigSchema>;
 
+export const AGENT_EVENT_SOURCES = [
+  "trigger",
+  "gateway",
+  "runtime",
+  "agent",
+  "egress",
+  "mcp",
+  "verifier",
+] as const;
+
+export const AGENT_ALLOWED_EVENT_KINDS = [
+  "info",
+  "tool_call",
+  "tool_result",
+  "error",
+  "exit",
+] as const;
+
+export const PRIORITY_MIN = 0;
+export const PRIORITY_MAX = 9;
+export const PrioritySchema = z.number().int().min(PRIORITY_MIN).max(PRIORITY_MAX);
+export const LabelPrioritiesSchema = z.record(z.string().min(1), PrioritySchema);
+export type LabelPriorities = z.infer<typeof LabelPrioritiesSchema>;
+
+/** Lower number = higher urgency (0 highest, 9 lowest). */
+export const DEFAULT_LABEL_PRIORITIES: Record<string, number> = {
+  "production-bug": 0,
+  "prod-bug": 0,
+  p0: 0,
+  sev0: 0,
+  critical: 0,
+  outage: 0,
+  incident: 0,
+  hotfix: 0,
+  bug: 1,
+  p1: 1,
+  sev1: 1,
+  security: 1,
+  regression: 1,
+  blocker: 1,
+  high: 2,
+  urgent: 2,
+  p2: 2,
+  performance: 2,
+  enhancement: 3,
+  feature: 3,
+  p3: 3,
+  docs: 7,
+  documentation: 7,
+  refactor: 7,
+  chore: 7,
+  "tech-debt": 7,
+  low: 9,
+  "nice-to-have": 9,
+  backlog: 9,
+  p4: 9,
+};
+
+export const AuthModeSchema = z.enum(["subscription", "gateway-proxy"]);
+export type AuthMode = z.infer<typeof AuthModeSchema>;
+
 export const FactoryDefaultsSchema = z.object({
   agent: z.string().min(1).default("demo-builder"),
-  authMode: z.enum(["gateway-proxy", "oauth-mount"]).default("gateway-proxy"),
+  authMode: AuthModeSchema.default("subscription"),
+  priority: PrioritySchema.default(5),
   sandbox: SandboxConfigSchema.default({}),
   verify: VerifyConfigSchema.default({}),
 });
@@ -202,8 +264,10 @@ export const TriggerRuleSchema = z.object({
   match: z.record(z.string(), z.unknown()).default({}),
   dedupeField: z.string().optional(),
   cooldownMs: z.number().int().nonnegative().default(0),
-  priority: z.number().int().default(5),
+  priority: PrioritySchema.default(5),
   defaultAgent: z.string().min(1).default("demo-builder"),
+  allowedAgents: z.array(z.string().min(1)).optional(),
+  promptTemplate: z.string().min(1).optional(),
   approvalRequired: z.boolean().default(false),
 });
 export type TriggerRule = z.infer<typeof TriggerRuleSchema>;
@@ -218,11 +282,11 @@ export const TaskEnvelopeSchema = z.object({
     ruleId: z.string().min(1),
   }),
   agent: z.string().min(1).default("demo-builder"),
-  authMode: z.enum(["gateway-proxy", "oauth-mount"]).default("gateway-proxy"),
+  authMode: AuthModeSchema.default("subscription"),
   sandbox: SandboxConfigSchema.default({}),
   verify: VerifyConfigSchema.default({}),
   approvalRequired: z.boolean().default(false),
-  priority: z.number().int().default(5),
+  priority: PrioritySchema.default(5),
   createdAt: z.string().datetime(),
   metadata: z.record(z.string(), z.unknown()).default({}),
 });
@@ -231,7 +295,7 @@ export type TaskEnvelope = z.infer<typeof TaskEnvelopeSchema>;
 export const AgentEventSchema = z.object({
   ts: z.string().datetime(),
   taskId: z.string().min(1),
-  source: z.enum(["trigger", "gateway", "runtime", "agent", "egress", "mcp", "verifier"]),
+  source: z.enum(AGENT_EVENT_SOURCES),
   kind: z.enum([
     "state",
     "info",
@@ -338,8 +402,11 @@ export const FactoryConfigSchema = z.object({
   version: z.number().int().default(1),
   gateway: z
     .object({
-      host: z.string().default("0.0.0.0"),
+      host: z.string().default("127.0.0.1"),
       port: z.number().int().default(4310),
+      hooksHost: z.string().default("127.0.0.1"),
+      hooksPort: z.number().int().default(4311),
+      brokerPort: z.number().int().default(4312),
     })
     .default({}),
   runtime: z
@@ -359,6 +426,7 @@ export const FactoryConfigSchema = z.object({
     })
     .default({}),
   defaults: FactoryDefaultsSchema.default({}),
+  labelPriorities: LabelPrioritiesSchema.default({}),
   visual: VisualConfigSchema.default({}),
   agents: z.record(z.string().min(1), AgentProfileSchema).default({}),
   guardrails: z.array(ResourceRefSchema).default([]),
@@ -392,6 +460,7 @@ export interface ResolvedFactoryConfig {
     rulesFile?: string;
   };
   defaults: FactoryDefaults;
+  labelPriorities: Record<string, number>;
   visual: VisualConfig;
   agents: Record<string, ResolvedAgentProfile>;
   guardrails: ResolvedResource[];
@@ -466,4 +535,210 @@ export function sanitizeArtifactFilename(raw: string): string {
     throw new Error(`Invalid artifact filename: ${raw}`);
   }
   return clean;
+}
+
+// --- Phase 1: Async Multi-Workspace Ports (Cloudflare DO / R2 / Secrets Store parity) ---
+
+export const DEFAULT_WORKSPACE_ID = "ws_default";
+export const SHARED_AUTH_SCOPE = "shared";
+
+export const WORKSPACE_STATUSES = [
+  "active",
+  "paused",
+  "pending_trust",
+  "unavailable",
+  "config_error",
+  "detaching",
+] as const;
+export type WorkspaceStatus = (typeof WORKSPACE_STATUSES)[number];
+
+export interface WorkspaceRecord {
+  id: string;
+  slug: string;
+  inputDir: string;
+  inputKey: string;
+  outputDir: string;
+  configPath: string;
+  activeConfigHash: string | null;
+  approvedCapsJson: string;
+  status: WorkspaceStatus;
+  statusDetail: string | null;
+  maxConcurrent: number;
+  weight: number;
+  vtime: number;
+}
+
+export interface StoredTaskRecord {
+  id: string;
+  workspaceId: string;
+  configHash: string;
+  idempotencyKey: string;
+  state: TaskState;
+  envelope: TaskEnvelope;
+  priority: number;
+  queuedMs: number;
+  notBeforeMs: number;
+  attempts: number;
+  maxAttempts: number;
+  leaseOwner: string | null;
+  leaseEpoch: number;
+  leaseExpiresMs: number | null;
+  cancelRequestedMs: number | null;
+  failureClass: string | null;
+  updatedAt: string;
+}
+
+export interface AcceptEventParams {
+  dedupeKey: string;
+  cooldownMs: number;
+  nowMs: number;
+  envelope: TaskEnvelope;
+  configHash?: string;
+  maxAttempts?: number;
+  delivery?: {
+    hookId: string;
+    deliveryId: string;
+    bodySha256: string;
+  };
+}
+
+export interface AcceptEventResult {
+  accepted: boolean;
+  duplicateDelivery?: boolean;
+  existingTaskId?: string | null;
+  task?: StoredTaskRecord;
+  reason: string;
+}
+
+export interface TransitionTaskParams {
+  taskId: string;
+  leaseEpoch: number;
+  allowedFrom: TaskState[];
+  toState: TaskState;
+  message?: string;
+  requireNotCancelled?: boolean;
+  failureClass?: string | null;
+  notBeforeMs?: number;
+}
+
+export interface StoredArtifactRecord {
+  id: number;
+  workspaceId: string;
+  taskId: string;
+  attempt: number;
+  filename: string;
+  contentType: string;
+  blobKey: string;
+  bytes: number;
+  sha256: string;
+  sealed: boolean;
+  createdAt: string;
+}
+
+export interface BlobPutResult {
+  blobKey: string;
+  bytes: number;
+  sha256: string;
+}
+
+/** Binary artifact storage port (local filesystem blobs today, R2 in Cloudflare mode). */
+export interface BlobStore {
+  put(workspaceId: string, content: Uint8Array): Promise<BlobPutResult>;
+  get(blobKey: string): Promise<Uint8Array | null>;
+  has(blobKey: string): Promise<boolean>;
+  delete(blobKey: string): Promise<boolean>;
+}
+
+export interface StoredAuthSessionRecord {
+  scope: string; // "shared" | workspaceId
+  name: string;
+  strategy: "api-key" | "bearer" | "oauth";
+  bindingHash: string;
+  version: number;
+  secretEnc: string;
+  refreshTokenEnc: string | null;
+  tokenType: string | null;
+  metadataJson: string | null;
+  issuedAt: string;
+  expiresAt: string | null;
+}
+
+export interface AuthVaultStore {
+  getSession(scope: string, name: string): Promise<StoredAuthSessionRecord | null>;
+  upsertSession(
+    session: Omit<StoredAuthSessionRecord, "version">
+  ): Promise<{ version: number }>;
+  compareAndDelete(scope: string, name: string, expectedVersion: number): Promise<boolean>;
+  deleteSession(scope: string, name: string): Promise<boolean>;
+  listSessions(scope?: string): Promise<StoredAuthSessionRecord[]>;
+  hasGrant(name: string, workspaceId: string): Promise<boolean>;
+  grant(name: string, workspaceId: string): Promise<void>;
+  revokeGrant(name: string, workspaceId: string): Promise<boolean>;
+}
+
+export interface SecretProvider {
+  get(name: string): Promise<string | undefined>;
+}
+
+export interface KeyProvider {
+  getMasterKey(): Promise<Uint8Array>;
+}
+
+/** Per-workspace transactional state port (SQLite today, one SQLite DO per workspace on Cloudflare). */
+export interface WorkspaceStore {
+  readonly workspaceId: string;
+  acceptEvent(params: AcceptEventParams): Promise<AcceptEventResult>;
+  enqueueTask(
+    envelope: TaskEnvelope,
+    opts?: { configHash?: string; maxAttempts?: number; nowMs?: number }
+  ): Promise<StoredTaskRecord>;
+  getTask(taskId: string): Promise<StoredTaskRecord | null>;
+  listTasks(opts?: { limit?: number; state?: TaskState }): Promise<StoredTaskRecord[]>;
+  claimNextTask(
+    workerId: string,
+    opts?: { nowMs?: number; leaseDurationMs?: number }
+  ): Promise<StoredTaskRecord | null>;
+  heartbeatTask(
+    taskId: string,
+    leaseEpoch: number,
+    opts?: { nowMs?: number; leaseDurationMs?: number }
+  ): Promise<boolean>;
+  transitionTask(params: TransitionTaskParams): Promise<boolean>;
+  requestCancel(taskId: string, opts?: { nowMs?: number; message?: string }): Promise<StoredTaskRecord | null>;
+  appendEvent(event: AgentEvent, opts?: { attempt?: number }): Promise<void>;
+  listEvents(taskId: string): Promise<AgentEvent[]>;
+  mintToken(taskId: string, opts?: { attempt?: number; ttlMs?: number; nowMs?: number }): Promise<string>;
+  verifyToken(
+    token: string,
+    nowMs?: number
+  ): Promise<{ taskId: string; workspaceId: string; attempt: number } | null>;
+  revokeTokens(taskId: string): Promise<void>;
+  upsertArtifact(params: {
+    taskId: string;
+    attempt: number;
+    filename: string;
+    contentType: string;
+    blobKey: string;
+    bytes: number;
+    sha256: string;
+  }): Promise<StoredArtifactRecord>;
+  sealArtifacts(taskId: string, attempt: number): Promise<number>;
+  listArtifacts(taskId: string, attempt?: number): Promise<StoredArtifactRecord[]>;
+  recordInboxFile(params: {
+    relPath: string;
+    sha256: string;
+    status: "accepted" | "ignored" | "quarantined";
+    error?: string | null;
+  }): Promise<void>;
+  saveConfigSnapshot(hash: string, resolvedJson: string): Promise<void>;
+  getConfigSnapshot(hash: string): Promise<string | null>;
+  transaction<T>(fn: () => Promise<T> | T): Promise<T>;
+}
+
+export interface WorkspaceRegistryStore {
+  upsertWorkspace(ws: WorkspaceRecord): Promise<void>;
+  getWorkspace(id: string): Promise<WorkspaceRecord | null>;
+  getWorkspaceBySlug(slug: string): Promise<WorkspaceRecord | null>;
+  listWorkspaces(): Promise<WorkspaceRecord[]>;
+  deleteWorkspace(id: string): Promise<boolean>;
 }

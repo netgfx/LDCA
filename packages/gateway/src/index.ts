@@ -1,3 +1,40 @@
-export { FactoryDatabase, type StoredTask, type StoredAuthSession } from "./db.js";
-export { AuthSessionManager, type TokenResult } from "./auth.js";
-export { createGatewayApp, startGatewayServer, type GatewayAppOptions } from "./app.js";
+export {
+  FactoryDatabase,
+  DEFAULT_WORKSPACE_ID,
+  SHARED_AUTH_SCOPE,
+  type StoredTask,
+  type StoredAuthSession,
+} from "./db.js";
+export { runMigrations, type MigrationOptions } from "./migrations.js";
+export {
+  createSqliteStores,
+  SqliteTxRunner,
+  SqliteWorkspaceStore,
+  SqliteWorkspaceRegistryStore,
+  SqliteAuthVaultStore,
+} from "./stores/sqlite.js";
+export {
+  AuthSessionManager,
+  EnvSecretProvider,
+  LocalKeyProvider,
+  computeMcpBindingHash,
+  loadOrCreateControlToken,
+  type TokenResult,
+} from "./auth.js";
+export {
+  createControlApp,
+  createHooksApp,
+  createBrokerApp,
+  createGatewayApp,
+  startGatewayServer,
+  type GatewayAppOptions,
+} from "./app.js";
+export {
+  createCoreControlApp,
+  createCoreHooksApp,
+  createCoreBrokerApp,
+  createCoreGatewayApp,
+  type CoreGatewayOptions,
+  type CoreAuthManager,
+  type CoreTriggerEvaluator,
+} from "./core.js";

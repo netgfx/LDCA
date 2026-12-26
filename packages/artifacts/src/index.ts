@@ -16,7 +16,7 @@ export { runVisualValidation, detectBrowserExecutable } from "./visual.js";
 export interface StagedArtifact {
   filename: string;
   contentType: string;
-  contentBase64: string;
+  content: Uint8Array;
   bytes: number;
   sha256: string;
 }
@@ -54,7 +54,7 @@ export async function writeArtifactBundle(params: {
     const safeName = sanitizeArtifactFilename(item.filename);
     await writeFile(
       path.join(artifactsSubdir, safeName),
-      Buffer.from(item.contentBase64, "base64")
+      params.stagedArtifacts.find((s) => s.filename === item.filename)?.content ?? item.content
     );
     artifactEntries.push({
       filename: safeName,

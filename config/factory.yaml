@@ -3,8 +3,11 @@
 version: 1
 
 gateway:
-  host: "0.0.0.0"
+  host: "127.0.0.1"
   port: 4310
+  hooksHost: "127.0.0.1"
+  hooksPort: 4311
+  brokerPort: 4312
 
 runtime:
   preferred: "podman" # "podman" | "docker"
@@ -20,7 +23,8 @@ paths:
 # Global defaults applied to tasks unless overridden by a rule or task payload
 defaults:
   agent: "demo-builder"
-  authMode: "gateway-proxy" # "gateway-proxy" | "oauth-mount"
+  authMode: "subscription" # "subscription" (local initial) | "gateway-proxy" (API-key / cloud seam)
+  priority: 5 # 0 (highest) to 9 (lowest)
   sandbox:
     runtime: "podman"
     cpus: 1
@@ -40,6 +44,13 @@ defaults:
       - "Hono"
       - "Dynamic Workers"
     visual: true
+
+# Override or extend built-in label priorities (0 highest, 9 lowest).
+# Built-in defaults already include: production-bug/prod-bug/p0/critical/hotfix -> 0, bug/p1/security -> 1.
+labelPriorities: {}
+  # bug: 0
+  # customer-escalation: 0
+  # flaky-test: 2
 
 visual:
   enabled: true
@@ -139,9 +150,10 @@ rules:
     source: "webhook:github"
     match:
       action: "labeled"
-      label: "agent-ready"
-    dedupeField: "issueId"
+      label.name: "agent-ready"
+    dedupeField: "issue.number"
     cooldownMs: 300000
     priority: 3
     defaultAgent: "claude-code"
+    promptTemplate: "Handle GitHub issue #{{issue.number}}: {{issue.title}}\n\n{{issue.body}}"
     approvalRequired: true

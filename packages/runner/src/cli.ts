@@ -1,15 +1,21 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { getAgentAdapter, listAgentAdapters } from "@ldca/agents";
 import { runVisualValidation } from "@ldca/artifacts";
+import { DEFAULT_WORKSPACE_ID, type ResolvedAgentProfile, type TaskEnvelope } from "@ldca/contracts";
 import {
   AuthSessionManager,
-  createGatewayApp,
+  createBrokerApp,
+  createControlApp,
+  createHooksApp,
   FactoryDatabase,
+  loadOrCreateControlToken,
   startGatewayServer,
 } from "@ldca/gateway";
 import { PodmanRuntimeAdapter } from "@ldca/runtime";
-import { StorageLayout } from "@ldca/storage";
+import { LocalBlobStore, StorageLayout } from "@ldca/storage";
 import {
   CriteriaEngine,
   loadFactoryConfig,
@@ -46,6 +52,20 @@ function makeStorage(cfg: Awaited<ReturnType<typeof loadConfig>>) {
   return new StorageLayout(rootDir, cfg.paths.outputDir, cfg.paths.stateDir, cfg.paths.inboxDir);
 }
 
+function openDatabase(storage: StorageLayout): { db: FactoryDatabase; blobStore: LocalBlobStore } {
+  const blobStore = new LocalBlobStore(storage.blobsDir);
+  const db = new FactoryDatabase(storage.dbPath, {
+    writeLegacyBlob: (workspaceId, bytes) => {
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const wsDir = path.join(storage.blobsDir, workspaceId);
+      mkdirSync(wsDir, { recursive: true });
+      writeFileSync(path.join(wsDir, sha256), bytes);
+      return { blobKey: `${workspaceId}/${sha256}`, bytes: bytes.byteLength, sha256 };
+    },
+  });
+  return { db, blobStore };
+}
+
 async function readSecret(promptText: string, fromStdinFlag: boolean): Promise<string> {
   if (fromStdinFlag) {
     const chunks: Buffer[] = [];
@@ -74,6 +94,53 @@ async function readSecret(promptText: string, fromStdinFlag: boolean): Promise<s
   });
 }
 
+async function startSplitServers(params: {
+  cfg: Awaited<ReturnType<typeof loadConfig>>;
+  storage: StorageLayout;
+  db: FactoryDatabase;
+  blobStore: LocalBlobStore;
+  brokerBindHost: string;
+}) {
+  const { cfg, storage, db, blobStore, brokerBindHost } = params;
+  const controlToken = loadOrCreateControlToken(storage.stateDir);
+  const authManager = new AuthSessionManager(db, storage.stateDir);
+  const criteria = new CriteriaEngine(cfg.rules, db, cfg.defaults, cfg.labelPriorities);
+
+  const sharedOpts = {
+    config: cfg,
+    authManager,
+    blobStore,
+    buildCliCommand: (task: TaskEnvelope, profile: ResolvedAgentProfile) =>
+      getAgentAdapter(profile.adapter).buildCliCommand(task, profile),
+  };
+
+  const controlServer = await startGatewayServer(
+    createControlApp(db, { ...sharedOpts, controlToken }),
+    cfg.gateway.host,
+    cfg.gateway.port
+  );
+  const hooksServer = await startGatewayServer(
+    createHooksApp(db, criteria),
+    cfg.gateway.hooksHost,
+    cfg.gateway.hooksPort
+  );
+  const brokerServer = await startGatewayServer(
+    createBrokerApp(db, sharedOpts),
+    brokerBindHost,
+    cfg.gateway.brokerPort
+  );
+
+  return {
+    criteria,
+    controlServer,
+    hooksServer,
+    brokerServer,
+    closeAll: async () => {
+      await Promise.all([controlServer.close(), hooksServer.close(), brokerServer.close()]);
+    },
+  };
+}
+
 async function cmdDoctor() {
   const cfg = await loadConfig();
   const runtime = new PodmanRuntimeAdapter(cfg.runtime.preferred);
@@ -90,7 +157,9 @@ async function cmdDoctor() {
   console.log(`GatewayHost: ${probe.gatewayHost}`);
   console.log(`Adapters:    ${listAgentAdapters().map((a) => a.id).join(", ")}`);
   console.log(`Profiles:    ${profileNames.length ? profileNames.join(", ") : "(defaults only)"}`);
-  console.log(`Resources:   ${cfg.guardrails.length} guardrail(s), ${cfg.skills.length} skill(s), ${cfg.mcps.length} MCP(s), ${cfg.rules.length} rule(s)`);
+  console.log(
+    `Resources:   ${cfg.guardrails.length} guardrail(s), ${cfg.skills.length} skill(s), ${cfg.mcps.length} MCP(s), ${cfg.rules.length} rule(s)`
+  );
   console.log("Status:      OK");
 }
 
@@ -112,29 +181,40 @@ async function cmdRunOnce() {
   const runtime = new PodmanRuntimeAdapter(cfg.runtime.preferred);
   const probe = await runtime.probe();
   await runtime.ensureNetwork(cfg.runtime.network);
-  await runtime.ensureVolume(cfg.runtime.cacheVolume);
 
-  const db = new FactoryDatabase(storage.dbPath);
-  const authManager = new AuthSessionManager(db, storage.stateDir);
-  const criteria = new CriteriaEngine(cfg.rules, db, cfg.defaults);
-  const app = createGatewayApp(db, criteria, {
-    config: cfg,
-    authManager,
-    buildCliCommand: (task, profile) => getAgentAdapter(profile.adapter).buildCliCommand(task, profile),
-  });
-  const server = await startGatewayServer(app, cfg.gateway.host, cfg.gateway.port);
+  const { db, blobStore } = openDatabase(storage);
+  const brokerBindHost = probe.os === "win32" ? probe.gatewayHost : "0.0.0.0";
+  const servers = await startSplitServers({ cfg, storage, db, blobStore, brokerBindHost });
 
   try {
-    console.log(`Gateway listening on http://${cfg.gateway.host}:${server.port} (container target: http://${probe.gatewayHost}:${server.port})`);
+    console.log(
+      `Control: http://${cfg.gateway.host}:${servers.controlServer.port} (bearer token in ${path.join(cfg.paths.stateDir, "control.token")})`
+    );
+    console.log(`Hooks:   http://${cfg.gateway.hooksHost}:${servers.hooksServer.port}`);
+    console.log(
+      `Broker:  http://${brokerBindHost}:${servers.brokerServer.port} (container target: http://${probe.gatewayHost}:${servers.brokerServer.port})`
+    );
 
-    // 1. Scan inbox/ through the declarative CriteriaEngine
-    const events = await readInboxEvents(storage.inboxDir);
+    const wsStore = db.forWorkspace(DEFAULT_WORKSPACE_ID);
+    // 1. Scan inbox/ through atomic acceptEvent (B4 + B11)
+    const events = await readInboxEvents(storage.inboxDir, {
+      onQuarantine: (q) => console.warn(`  [!] Quarantined ${q.filename}: ${q.error}`),
+    });
     console.log(`Found ${events.length} inbox event(s).`);
     for (const ev of events) {
-      const result = criteria.evaluate(ev);
-      if (result.matched && result.envelope) {
-        db.enqueueTask(result.envelope);
-        console.log(`  [+] Queued ${result.envelope.id} (${result.reason})`);
+      const candidate = servers.criteria.matchCandidate(ev);
+      if (!candidate.matched) {
+        console.log(`  [-] Ignored ${ev.id} (${candidate.reason})`);
+        continue;
+      }
+      const result = await wsStore.acceptEvent({
+        dedupeKey: candidate.dedupeKey,
+        cooldownMs: candidate.cooldownMs,
+        nowMs: Date.now(),
+        envelope: candidate.envelope,
+      });
+      if (result.accepted && result.task) {
+        console.log(`  [+] Queued ${result.task.id} (p${result.task.priority}) (${result.reason})`);
       } else {
         console.log(`  [-] Ignored ${ev.id} (${result.reason})`);
       }
@@ -143,22 +223,25 @@ async function cmdRunOnce() {
     // 2. Drain queued tasks one by one
     let processed = 0;
     while (true) {
-      const leased = db.claimNextQueued("local-runner");
+      const leased = await wsStore.claimNextTask("local-runner");
       if (!leased) break;
       console.log(`Running ${leased.id}: "${leased.envelope.title}" [${leased.envelope.agent}]`);
       const out = await executeTask({
         task: leased,
         db,
+        blobStore,
         runtime,
         storage,
         hostProbe: probe,
         image: cfg.runtime.image,
         network: cfg.runtime.network,
         cacheVolume: cfg.runtime.cacheVolume,
-        gatewayPort: server.port,
+        gatewayPort: servers.brokerServer.port,
         config: cfg,
       });
-      console.log(`  -> state=${out.state} verify=${out.verification.passed ? "PASS" : "FAIL"} visual=${out.visualVerification ? (out.visualVerification.passed ? "PASS" : "FAIL") : "SKIP"}`);
+      console.log(
+        `  -> state=${out.state} verify=${out.verification.passed ? "PASS" : "FAIL"} visual=${out.visualVerification ? (out.visualVerification.passed ? "PASS" : "FAIL") : "SKIP"}`
+      );
       console.log(`  -> bundle=${out.bundleDir}`);
       processed++;
     }
@@ -167,7 +250,7 @@ async function cmdRunOnce() {
       console.log("No new queued tasks to execute (existing inbox files were already deduplicated).");
     }
   } finally {
-    await server.close();
+    await servers.closeAll();
     db.close();
   }
 }
@@ -175,7 +258,7 @@ async function cmdRunOnce() {
 async function cmdStatus() {
   const cfg = await loadConfig();
   const storage = makeStorage(cfg);
-  const db = new FactoryDatabase(storage.dbPath);
+  const { db } = openDatabase(storage);
   try {
     const tasks = db.listTasks();
     if (tasks.length === 0) {
@@ -183,7 +266,7 @@ async function cmdStatus() {
       return;
     }
     for (const t of tasks) {
-      console.log(`${t.id}  [${t.state}]  agent=${t.envelope.agent}  title="${t.envelope.title}"`);
+      console.log(`${t.id}  [${t.state}]  p${t.envelope.priority}  agent=${t.envelope.agent}  title="${t.envelope.title}"`);
     }
   } finally {
     db.close();
@@ -194,18 +277,16 @@ async function cmdUp() {
   const cfg = await loadConfig();
   const storage = makeStorage(cfg);
   await storage.ensureLocalDirs();
-  const db = new FactoryDatabase(storage.dbPath);
-  const authManager = new AuthSessionManager(db, storage.stateDir);
-  const criteria = new CriteriaEngine(cfg.rules, db, cfg.defaults);
-  const app = createGatewayApp(db, criteria, {
-    config: cfg,
-    authManager,
-    buildCliCommand: (task, profile) => getAgentAdapter(profile.adapter).buildCliCommand(task, profile),
-  });
-  const server = await startGatewayServer(app, cfg.gateway.host, cfg.gateway.port);
-  console.log(`LDCA Gateway running on http://${cfg.gateway.host}:${server.port} using ${cfg.configPath} (Ctrl+C to stop)`);
+  const { db, blobStore } = openDatabase(storage);
+  const servers = await startSplitServers({ cfg, storage, db, blobStore, brokerBindHost: "127.0.0.1" });
+  console.log(
+    `LDCA Control: http://${cfg.gateway.host}:${servers.controlServer.port} (bearer token in ${path.join(cfg.paths.stateDir, "control.token")})`
+  );
+  console.log(`LDCA Hooks:   http://${cfg.gateway.hooksHost}:${servers.hooksServer.port}`);
+  console.log(`LDCA Broker:  http://127.0.0.1:${servers.brokerServer.port}`);
+  console.log(`Using config: ${cfg.configPath} (Ctrl+C to stop)`);
   process.on("SIGINT", async () => {
-    await server.close();
+    await servers.closeAll();
     db.close();
     process.exit(0);
   });
@@ -262,7 +343,7 @@ async function cmdAuth() {
   const cfg = await loadConfig();
   const storage = makeStorage(cfg);
   await storage.ensureLocalDirs();
-  const db = new FactoryDatabase(storage.dbPath);
+  const { db } = openDatabase(storage);
   const authManager = new AuthSessionManager(db, storage.stateDir);
 
   try {

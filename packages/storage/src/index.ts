@@ -1,6 +1,8 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
+export { LocalBlobStore } from "./blobs.js";
+
 /**
  * Cross-platform storage layout helper.
  * - Uses Podman named volumes for hot caches (fast across Windows WSL2, macOS VirtioFS, Linux).
@@ -23,6 +25,10 @@ export class StorageLayout {
     return path.join(this.stateDir, "factory.sqlite");
   }
 
+  get blobsDir(): string {
+    return path.join(this.stateDir, "blobs");
+  }
+
   get inboxDir(): string {
     return path.resolve(this.rootDir, this.inboxDirName);
   }
@@ -34,6 +40,7 @@ export class StorageLayout {
 
   async ensureLocalDirs(): Promise<void> {
     await mkdir(this.stateDir, { recursive: true });
+    await mkdir(this.blobsDir, { recursive: true });
     await mkdir(this.inboxDir, { recursive: true });
     await mkdir(path.resolve(this.rootDir, this.outputDirName), { recursive: true });
   }
