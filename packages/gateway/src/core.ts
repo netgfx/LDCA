@@ -76,6 +76,12 @@ export interface CoreGatewayOptions {
   authManager?: CoreAuthManager;
   blobStore?: BlobStore;
   buildCliCommand?: (task: TaskEnvelope, profile: ResolvedAgentProfile) => string[];
+  buildSessionPlan?: (
+    task: TaskEnvelope,
+    profile: ResolvedAgentProfile,
+    mcps: McpServerConfig[]
+  ) => unknown;
+  getRepoBundleBase64?: (task: TaskEnvelope) => Promise<string | null> | string | null;
   controlToken?: string;
 }
 
@@ -196,7 +202,7 @@ function mountHookRoutes(app: Hono, store: WorkspaceStore, criteria: CoreTrigger
 }
 
 function mountBrokerRoutes(app: Hono, store: WorkspaceStore, options: CoreGatewayOptions) {
-  const { config, authManager, blobStore, buildCliCommand } = options;
+  const { config, authManager, blobStore, buildCliCommand, buildSessionPlan, getRepoBundleBase64 } = options;
 
   async function authTask(authHeader: string | undefined) {
     if (!authHeader?.startsWith("Bearer ")) return null;
@@ -219,6 +225,11 @@ function mountBrokerRoutes(app: Hono, store: WorkspaceStore, options: CoreGatewa
     const mcps = profile ? getAgentMcps(config, profile) : [];
     const cliCommand =
       profile && buildCliCommand ? buildCliCommand(task.envelope, profile) : undefined;
+    const sessionPlan =
+      profile && buildSessionPlan ? buildSessionPlan(task.envelope, profile, mcps) : undefined;
+    const repoBundleBase64 = getRepoBundleBase64
+      ? await getRepoBundleBase64(task.envelope)
+      : null;
 
     return c.json({
       id: task.envelope.id,
@@ -246,6 +257,8 @@ function mountBrokerRoutes(app: Hono, store: WorkspaceStore, options: CoreGatewa
           }
         : { guardrails: [], skills: [] }),
       ...(cliCommand ? { cliCommand } : {}),
+      ...(sessionPlan !== undefined ? { sessionPlan } : {}),
+      ...(repoBundleBase64 ? { repoBundleBase64 } : {}),
       mcps: mcps.map((m) => serializeMcpDescriptor(m, authManager)),
       verify: task.envelope.verify,
       egressAllowlist: task.envelope.sandbox.egressAllowlist,

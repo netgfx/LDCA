@@ -133,6 +133,99 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
+export interface WizardContext {
+  ldcaHome: string;
+  adapters: string[];
+  ceilings: {
+    cpus: number;
+    memoryMb: number;
+    pidsLimit: number;
+    timeoutSec: number;
+    maxConcurrentPerWorkspace: number;
+  };
+  grants: {
+    egressAllowlist: string[];
+    allowSubscriptionAuth: boolean;
+  };
+  imageAliases: string[];
+  allowedExtraArgs: Record<string, string[]>;
+  defaults: {
+    agent: string;
+    authMode: "subscription" | "gateway-proxy";
+    priority: number;
+    sandbox: {
+      cpus: number;
+      memoryMb: number;
+      pidsLimit: number;
+      timeoutSec: number;
+      egressAllowlist: string[];
+    };
+    verify: {
+      kind: "html-artifact" | "none";
+      requiredFile: string;
+      requiredTerms: string[];
+      visual: boolean;
+    };
+  };
+  builtInLabelPriorities: Record<string, number>;
+  daemonLabelPriorities: Record<string, number>;
+  sharedMcps: Array<{
+    name: string;
+    mode: string;
+    transport: string;
+    url: string | null;
+    authStrategy: string;
+    grantedWorkspaces: string[];
+  }>;
+}
+
+export interface InspectFolderResult {
+  inputDir: string;
+  suggestedSlug: string;
+  suggestedOutputDir: string;
+  isGitRepo: boolean;
+  gitBranch: string | null;
+  hasInbox: boolean;
+  existingConfigFile: string | null;
+  existingFormat: "yaml" | "json";
+  existingConfig: Record<string, unknown> | null;
+  configParseError: string | null;
+  alreadyAttached: WorkspaceSummary | null;
+  suggestedResources: string[];
+  overlapErrors: string[];
+}
+
+export interface ValidateWizardResult {
+  ok: boolean;
+  formatted: string;
+  errors: string[];
+  warnings: string[];
+  capabilities: {
+    egressAllowlist: string[];
+    mcpOrigins: string[];
+    sharedMcps: string[];
+    adapters: string[];
+    imageAliases: string[];
+    extraArgs: string[];
+    maxCpus: number;
+    maxMemoryMb: number;
+    maxPidsLimit: number;
+    maxTimeoutSec: number;
+    authModes: string[];
+    approvalBypassed: boolean;
+    verifyDisabled: boolean;
+    hooks: string[];
+  } | null;
+}
+
+export interface AuthSessionMeta {
+  scope: string;
+  name: string;
+  strategy: string;
+  version: number;
+  expiresAt: string | null;
+}
+
 export const api = {
   getDaemon: () => apiFetch<{ daemon: DaemonInfo; runtimeProbe: RuntimeProbeInfo }>("/api/daemon"),
   startDaemon: () => apiFetch<{ started: boolean; status: DaemonInfo; error?: string }>("/api/daemon/start", { method: "POST" }),
@@ -156,4 +249,49 @@ export const api = {
     }),
   listDirs: (dirPath?: string) =>
     apiFetch<ListDirsResult>(`/api/system/list-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ""}`),
+  getWizardContext: () => apiFetch<WizardContext>("/api/wizard/context"),
+  inspectFolder: (body: { inputDir: string; outputDir?: string; excludeWorkspaceId?: string }) =>
+    apiFetch<InspectFolderResult>("/api/wizard/inspect-folder", { method: "POST", body: JSON.stringify(body) }),
+  checkResourcePath: (body: { inputDir: string; relPath: string }) =>
+    apiFetch<{ ok: boolean; resolved?: string; isFile?: boolean; isDirectory?: boolean; error?: string }>(
+      "/api/wizard/check-resource-path",
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  validateWizard: (body: {
+    inputDir: string;
+    outputDir: string;
+    maxConcurrent: number;
+    format: "yaml" | "json";
+    config: unknown;
+    excludeWorkspaceId?: string;
+  }) => apiFetch<ValidateWizardResult>("/api/wizard/validate", { method: "POST", body: JSON.stringify(body) }),
+  applyWizard: (body: {
+    inputDir: string;
+    outputDir: string;
+    slug: string;
+    maxConcurrent: number;
+    format: "yaml" | "json";
+    config: unknown;
+    workspaceId?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      workspace: WorkspaceSummary;
+      configPath: string;
+      inboxDir: string;
+      sharedMcpRefs: string[];
+    }>("/api/wizard/apply", { method: "POST", body: JSON.stringify(body) }),
+  listAuthSessions: (scope?: string) =>
+    apiFetch<{ sessions: AuthSessionMeta[] }>(`/api/auth/sessions${scope ? `?scope=${encodeURIComponent(scope)}` : ""}`),
+  saveAuthToken: (body: {
+    scope: string;
+    name: string;
+    strategy: "bearer" | "api-key";
+    token: string;
+    expiresInSec?: number;
+  }) => apiFetch<{ ok: boolean; session: AuthSessionMeta }>("/api/auth/token", { method: "POST", body: JSON.stringify(body) }),
+  deleteAuthToken: (body: { scope: string; name: string }) =>
+    apiFetch<{ ok: boolean; removed: boolean }>("/api/auth/token", { method: "DELETE", body: JSON.stringify(body) }),
+  grantSharedMcp: (body: { mcpName: string; workspaceId: string }) =>
+    apiFetch<{ ok: boolean }>("/api/auth/grant", { method: "POST", body: JSON.stringify(body) }),
 };

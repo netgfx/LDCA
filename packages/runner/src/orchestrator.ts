@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { getAgentAdapter } from "@ldca/agents";
 import { runVisualValidation, writeArtifactBundle, type StagedArtifact } from "@ldca/artifacts";
 import {
   DEFAULT_WORKSPACE_ID,
   type BlobStore,
+  type ContainerRunResult,
   type HostProbe,
   type ResolvedFactoryConfig,
   type RuntimeAdapter,
+  type TaskEnvelope,
   type TaskState,
   type VerificationResult,
   type VisualValidationResult,
@@ -16,12 +19,32 @@ import {
 import type { FactoryDatabase, StoredTask } from "@ldca/gateway";
 import type { StorageLayout } from "@ldca/storage";
 import { resolveAgentProfile } from "@ldca/triggers";
+import { importRepoBundleResult, isGitRepository } from "./repo-bundle.js";
+
+export interface IsolatedRelayRuntime {
+  runIsolatedAgentWithRelay(params: {
+    task: TaskEnvelope;
+    image: string;
+    relayImage: string;
+    hostNetwork: string;
+    hostBrokerUrl: string;
+    taskToken: string;
+    hostProbe: HostProbe;
+    installId: string;
+    workspaceId: string;
+    attempt: number;
+    agentMode: string;
+    subscriptionToken?: string;
+    extraEnv?: Record<string, string>;
+    signal?: AbortSignal;
+  }): Promise<ContainerRunResult>;
+}
 
 export interface RunTaskOptions {
   task: StoredTask;
   db: FactoryDatabase;
   blobStore: BlobStore;
-  runtime: RuntimeAdapter;
+  runtime: RuntimeAdapter & Partial<IsolatedRelayRuntime>;
   storage: StorageLayout;
   hostProbe: HostProbe;
   image: string;
@@ -30,6 +53,14 @@ export interface RunTaskOptions {
   gatewayPort: number;
   config?: ResolvedFactoryConfig;
   workspaceId?: string;
+  isolatedRelay?: {
+    relayImage: string;
+    installId: string;
+    repoDir?: string;
+    subscriptionToken?: string;
+    signal?: AbortSignal;
+  };
+  withVisualLock?: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 /**
@@ -76,16 +107,34 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
       throw new Error(`Lost lease before starting task ${task.id} (epoch=${leaseEpoch})`);
     }
 
-    const runResult = await runtime.runAgentContainer({
-      task: task.envelope,
-      image: opts.image,
-      network: opts.network,
-      cacheVolume: opts.cacheVolume,
-      gatewayUrl,
-      taskToken,
-      hostProbe,
-      env: containerEnv,
-    });
+    const runResult =
+      opts.isolatedRelay && typeof runtime.runIsolatedAgentWithRelay === "function"
+        ? await runtime.runIsolatedAgentWithRelay({
+            task: task.envelope,
+            image: opts.image,
+            relayImage: opts.isolatedRelay.relayImage,
+            hostNetwork: opts.network,
+            hostBrokerUrl: gatewayUrl,
+            taskToken,
+            hostProbe,
+            installId: opts.isolatedRelay.installId,
+            workspaceId,
+            attempt,
+            agentMode: containerEnv.LDCA_AGENT_MODE ?? profile.adapter,
+            subscriptionToken: opts.isolatedRelay.subscriptionToken,
+            extraEnv: containerEnv,
+            signal: opts.isolatedRelay.signal,
+          })
+        : await runtime.runAgentContainer({
+            task: task.envelope,
+            image: opts.image,
+            network: opts.network,
+            cacheVolume: opts.cacheVolume,
+            gatewayUrl,
+            taskToken,
+            hostProbe,
+            env: containerEnv,
+          });
 
     logs += `=== AGENT CONTAINER (${runResult.durationMs}ms, exit ${runResult.exitCode}) ===\n`;
     if (runResult.stdout) logs += `${runResult.stdout}\n`;
@@ -116,6 +165,50 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
     }
 
     const target = staged.find((a) => a.filename === task.envelope.verify.requiredFile);
+
+    // Safely import agent git bundle into refs/ldca/<taskId> without modifying the host branch.
+    const resultBundle = staged.find((a) => a.filename === "result.bundle");
+    if (
+      runResult.exitCode === 0 &&
+      resultBundle &&
+      opts.isolatedRelay?.repoDir &&
+      (await isGitRepository(opts.isolatedRelay.repoDir))
+    ) {
+      const tmpImportDir = await mkdtemp(path.join(os.tmpdir(), "ldca-import-"));
+      try {
+        const tmpBundle = path.join(tmpImportDir, "result.bundle");
+        await writeFile(tmpBundle, resultBundle.content);
+        const imported = await importRepoBundleResult({
+          repoDir: opts.isolatedRelay.repoDir,
+          resultBundlePath: tmpBundle,
+          taskId: task.id,
+        });
+        await wsStore.appendEvent(
+          {
+            ts: new Date().toISOString(),
+            taskId: task.id,
+            source: "gateway",
+            kind: "info",
+            message: `Imported agent commit ${imported.commitSha.slice(0, 12)} into ${imported.refName}`,
+            data: { refName: imported.refName, commitSha: imported.commitSha },
+          },
+          { attempt }
+        );
+      } catch (err) {
+        await wsStore.appendEvent(
+          {
+            ts: new Date().toISOString(),
+            taskId: task.id,
+            source: "gateway",
+            kind: "error",
+            message: `Failed to import result.bundle: ${err instanceof Error ? err.message : String(err)}`,
+          },
+          { attempt }
+        );
+      } finally {
+        await rm(tmpImportDir, { recursive: true, force: true });
+      }
+    }
 
     let verification: VerificationResult;
     if (runResult.exitCode !== 0) {
@@ -193,14 +286,18 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
       const htmlPath = path.join(tempStageDir, target.filename);
       await writeFile(htmlPath, target.content);
 
-      visualVerification = await runVisualValidation({
-        htmlFilePath: htmlPath,
-        screenshotsDir: path.join(bundleDir, "screenshots"),
-        serveRoot: tempStageDir,
-        browserPath: opts.config?.visual.browserPath,
-        desktopViewport: opts.config?.visual.desktopViewport,
-        narrowViewport: opts.config?.visual.narrowViewport,
-      });
+      const runVisual = () =>
+        runVisualValidation({
+          htmlFilePath: htmlPath,
+          screenshotsDir: path.join(bundleDir, "screenshots"),
+          serveRoot: tempStageDir,
+          browserPath: opts.config?.visual.browserPath,
+          desktopViewport: opts.config?.visual.desktopViewport,
+          narrowViewport: opts.config?.visual.narrowViewport,
+        });
+      visualVerification = opts.withVisualLock
+        ? await opts.withVisualLock(runVisual)
+        : await runVisual();
       await wsStore.appendEvent(
         {
           ts: new Date().toISOString(),

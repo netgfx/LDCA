@@ -6,6 +6,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Settings2,
   ShieldCheck,
   Square,
   Terminal,
@@ -21,6 +22,7 @@ import {
   type WorkspaceSummary,
 } from "./api";
 import { FolderPickerModal } from "./components/FolderPickerModal";
+import { WizardView } from "./components/WizardView";
 
 type NavTab = "dashboard" | "wizard" | "runs" | "settings";
 
@@ -71,6 +73,7 @@ export function App() {
 
   const [showFolderTest, setShowFolderTest] = useState(false);
   const [lastPickedFolder, setLastPickedFolder] = useState<string | null>(null);
+  const [wizardEditWs, setWizardEditWs] = useState<WorkspaceSummary | null>(null);
 
   const [detachTarget, setDetachTarget] = useState<WorkspaceSummary | null>(null);
   const [detachCancelRunning, setDetachCancelRunning] = useState(false);
@@ -167,7 +170,7 @@ export function App() {
           {(
             [
               ["dashboard", "Dashboard"],
-              ["wizard", "Setup Wizard (U2)"],
+              ["wizard", "Setup Wizard"],
               ["runs", "Runs (U4)"],
               ["settings", "Settings (U4)"],
             ] as const
@@ -175,7 +178,10 @@ export function App() {
             <button
               key={id}
               type="button"
-              onClick={() => setTab(id)}
+              onClick={() => {
+                if (id === "wizard") setWizardEditWs(null);
+                setTab(id);
+              }}
               className={`px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                 tab === id
                   ? "bg-[#e9f2f9] text-[#0f5c99]"
@@ -399,8 +405,15 @@ export function App() {
                   {workspaces.length} registered folder{workspaces.length === 1 ? "" : "s"}
                 </p>
               </div>
-              <button type="button" className="btn btn-primary" onClick={() => setTab("wizard")}>
-                + New Workspace (U2)
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setWizardEditWs(null);
+                  setTab("wizard");
+                }}
+              >
+                + New Workspace
               </button>
             </div>
 
@@ -488,6 +501,17 @@ export function App() {
                               type="button"
                               className="btn px-2 py-1 text-xs"
                               disabled={busyAction !== null || !ws.inputDir}
+                              onClick={() => {
+                                setWizardEditWs(ws);
+                                setTab("wizard");
+                              }}
+                            >
+                              <Settings2 size={11} /> Edit Config
+                            </button>
+                            <button
+                              type="button"
+                              className="btn px-2 py-1 text-xs"
+                              disabled={busyAction !== null || !ws.inputDir}
                               onClick={() =>
                                 void runAction(`reload-${ws.id}`, async () => {
                                   await api.reloadWorkspace(ws.id);
@@ -568,18 +592,31 @@ export function App() {
             )}
           </section>
         </div>
+      ) : tab === "wizard" ? (
+        <WizardView
+          editWorkspace={wizardEditWs}
+          onFinished={async (ws) => {
+            setWizardEditWs(null);
+            setBannerInfo(`Workspace "${ws.slug}" saved and attached.`);
+            setTab("dashboard");
+            await refresh();
+          }}
+          onCancel={() => {
+            setWizardEditWs(null);
+            setTab("dashboard");
+          }}
+        />
       ) : (
         <section className="sheet p-6">
           <div className="font-mono-tech mb-1 text-[11px] uppercase tracking-wider text-[#0f5c99]">
             Planned Next Phase
           </div>
           <h2 className="m-0 text-base font-semibold text-[#17212b]">
-            {tab === "wizard" && "5-Step Workspace & YAML Setup Wizard (Phase U2)"}
             {tab === "runs" && "Runs, Artifacts & Diff Inspector (Phase U4)"}
             {tab === "settings" && "Daemon Configuration Editor (Phase U4)"}
           </h2>
           <p className="mt-2 max-w-2xl text-xs text-[#4e5e70]">
-            Phase U1 covers the loopback BFF shell, CSRF/Origin security, native folder picker, daemon start/stop/reload controls, pending-trust banner, and workspace lifecycle actions. Use the Dashboard tab to operate the daemon now.
+            Use Dashboard to operate the daemon and workspaces, or Setup Wizard to build and attach validated <code className="font-mono-tech">ldca.yaml</code> configs.
           </p>
         </section>
       )}

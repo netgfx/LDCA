@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   RawTriggerEventSchema,
   TriggerRuleSchema,
@@ -44,6 +44,8 @@ export {
   resolveContainedPath,
   type LoadedDaemonConfig,
 } from "./workspace-config.js";
+
+export { parseYaml, stringifyYaml };
 
 export {
   buildEnvelopeForRule,

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { getAgentAdapter, listAgentAdapters } from "@ldca/agents";
+import { buildAgentSessionPlan, getAgentAdapter, listAgentAdapters } from "@ldca/agents";
 import { runVisualValidation } from "@ldca/artifacts";
 import {
   DEFAULT_WORKSPACE_ID,
@@ -29,9 +31,11 @@ import {
   loadFactoryConfig,
   readInboxEvents,
   redactFactoryConfig,
+  resolveAgentProfile,
 } from "@ldca/triggers";
 import { LdcaDaemon } from "./daemon.js";
 import { executeTask } from "./orchestrator.js";
+import { createRepoBundle, isGitRepository } from "./repo-bundle.js";
 import {
   attachWorkspace,
   detachWorkspace,
@@ -316,18 +320,76 @@ async function cmdUp() {
   const daemonCfg = await loadDaemonConfig(getLdcaHome());
   const { db, blobStore } = openDaemonDb(daemonCfg.ldcaHome);
   const runtime = new PodmanRuntimeAdapter(daemonCfg.config.runtime.preferred);
+  const installId = createHash("sha256").update(daemonCfg.ldcaHome).digest("hex").slice(0, 12);
+
+  // Best-effort cleanup of stale containers left behind by a prior daemon crash.
+  await runtime.cleanupOrphanContainers(installId).catch(() => {});
 
   const daemon = new LdcaDaemon({
     daemon: daemonCfg,
     db,
     blobStore,
     runtime,
-    execute: async ({ task, config, storage, visualSemaphore }) => {
+    execute: async ({ workspace, task, config, storage, visualSemaphore, signal }) => {
       const probe = await runtime.probe();
       await runtime.ensureNetwork(daemonCfg.config.runtime.network);
       const brokerBindHost = probe.os === "win32" ? probe.gatewayHost : "0.0.0.0";
       const controlToken = loadOrCreateControlToken(daemonCfg.ldcaHome);
       const authManager = new AuthSessionManager(db, daemonCfg.ldcaHome, task.workspaceId);
+
+      const safeTaskId = task.id.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48);
+      const relayBrokerBase = `http://ldca-relay-${safeTaskId}:4312`;
+
+      const profile = resolveAgentProfile(config.resolved, task.envelope.agent);
+      const alias = config.imageAliases[profile.name];
+      const agentImage =
+        (alias && daemonCfg.config.runtime.images[alias]) ||
+        daemonCfg.config.runtime.images[profile.adapter] ||
+        daemonCfg.config.runtime.images.default ||
+        "localhost/ldca-base:local";
+      const relayImage =
+        daemonCfg.config.runtime.images.relay ?? "localhost/ldca-relay:local";
+
+      // Snapshot host repository commit into an isolated bundle (never bind-mount .git).
+      let bundleTmpDir: string | null = null;
+      let repoBundleBase64: string | null = null;
+      let repoIsGit = false;
+      if (workspace.inputDir && existsSync(workspace.inputDir)) {
+        repoIsGit = await isGitRepository(workspace.inputDir);
+        if (repoIsGit) {
+          bundleTmpDir = await mkdtemp(path.join(os.tmpdir(), "ldca-bundle-"));
+          const destPath = path.join(bundleTmpDir, "repo.bundle");
+          await createRepoBundle({ repoDir: workspace.inputDir, destPath });
+          const buf = await readFile(destPath);
+          repoBundleBase64 = buf.toString("base64");
+        }
+      }
+
+      // Subscription OAuth token handoff strictly via spawn env (never argv or files).
+      let subscriptionToken: string | undefined;
+      if (
+        daemonCfg.config.grants.allowSubscriptionAuth &&
+        task.envelope.authMode === "subscription" &&
+        profile.adapter === "claude-code"
+      ) {
+        const res = await authManager.getValidToken(
+          {
+            name: "subscription:claude-code",
+            enabled: true,
+            mode: "gateway",
+            transport: "http",
+            headers: {},
+            args: [],
+            env: {},
+            allowedTools: [],
+            auth: { strategy: "bearer", refreshSkewSec: 0 },
+          },
+          Date.now(),
+          task.workspaceId
+        );
+        subscriptionToken = (res?.ok ? res.token : undefined) ?? process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      }
+
       const brokerServer = await startGatewayServer(
         createBrokerApp(
           db,
@@ -337,6 +399,15 @@ async function cmdUp() {
             blobStore,
             controlToken,
             buildCliCommand: (t, p) => getAgentAdapter(p.adapter).buildCliCommand(t, p),
+            buildSessionPlan: (t, p, mcps) =>
+              buildAgentSessionPlan({
+                task: t,
+                profile: p,
+                mcps,
+                authMode: t.authMode,
+                gatewayBaseUrl: relayBrokerBase,
+              }),
+            getRepoBundleBase64: () => repoBundleBase64,
           },
           task.workspaceId
         ),
@@ -344,24 +415,33 @@ async function cmdUp() {
         0
       );
       try {
-        await visualSemaphore.run(() =>
-          executeTask({
-            task,
-            db,
-            blobStore,
-            runtime,
-            storage,
-            hostProbe: probe,
-            image: daemonCfg.config.runtime.images.default ?? "localhost/ldca-base:local",
-            network: daemonCfg.config.runtime.network,
-            cacheVolume: "",
-            gatewayPort: brokerServer.port,
-            config: config.resolved,
-            workspaceId: task.workspaceId,
-          })
-        );
+        await executeTask({
+          task,
+          db,
+          blobStore,
+          runtime,
+          storage,
+          hostProbe: probe,
+          image: agentImage,
+          network: daemonCfg.config.runtime.network,
+          cacheVolume: "",
+          gatewayPort: brokerServer.port,
+          config: config.resolved,
+          workspaceId: task.workspaceId,
+          isolatedRelay: {
+            relayImage,
+            installId,
+            repoDir: repoIsGit ? workspace.inputDir : undefined,
+            subscriptionToken,
+            signal,
+          },
+          withVisualLock: (fn) => visualSemaphore.run(fn),
+        });
       } finally {
         await brokerServer.close();
+        if (bundleTmpDir) {
+          await rm(bundleTmpDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
     },
   });

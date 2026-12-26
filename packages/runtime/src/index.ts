@@ -248,6 +248,134 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
+  /** Check whether a local container image exists without pulling. */
+  async imageExists(tag: string): Promise<boolean> {
+    const bin = await this.getBin();
+    const res = await runBinary(bin, ["image", "exists", tag], { timeoutMs: 8_000 });
+    return res.exitCode === 0;
+  }
+
+  /** Remove a per-run network cleanly (best-effort). */
+  async removeNetwork(name: string): Promise<void> {
+    const bin = await this.getBin();
+    await runBinary(bin, ["network", "rm", "-f", name], { timeoutMs: 10_000 });
+  }
+
+  /**
+   * Execute an agent container strictly on a per-run --internal, DNS-disabled network
+   * behind an ephemeral ldca-relay sidecar. Never mounts host credentials or .git.
+   */
+  async runIsolatedAgentWithRelay(params: {
+    task: TaskEnvelope;
+    image: string;
+    relayImage: string;
+    hostNetwork: string;
+    hostBrokerUrl: string;
+    taskToken: string;
+    hostProbe: HostProbe;
+    installId: string;
+    workspaceId: string;
+    attempt: number;
+    agentMode: string;
+    subscriptionToken?: string;
+    extraEnv?: Record<string, string>;
+    signal?: AbortSignal;
+  }): Promise<ContainerRunResult> {
+    const bin = await this.getBin();
+    const started = Date.now();
+    const hasRelay = await this.imageExists(params.relayImage);
+    if (!hasRelay) {
+      throw new Error(
+        `Relay image "${params.relayImage}" not found. Build it with: ${bin} build -t ${params.relayImage} -f containers/Containerfile.relay containers`
+      );
+    }
+
+    const safeId = params.task.id.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48);
+    const internalNet = `ldca-int-${safeId}`;
+    const relayName = `ldca-relay-${safeId}`;
+    const agentName = `ldca-agent-${safeId}`;
+
+    await this.ensureNetwork(params.hostNetwork);
+    await this.ensureInternalNetwork(internalNet);
+
+    const relayRunArgs = this.buildRelayRunArgs({
+      name: relayName,
+      relayImage: params.relayImage,
+      internalNetwork: internalNet,
+      hostNetwork: params.hostNetwork,
+      hostBrokerUrl: params.hostBrokerUrl,
+      egressAllowlist: params.task.sandbox.egressAllowlist,
+      installId: params.installId,
+      workspaceId: params.workspaceId,
+      taskId: params.task.id,
+    });
+    const detachedRelayArgs = ["run", "-d", ...relayRunArgs.slice(1)];
+    if (bin === "docker" || process.platform === "linux") {
+      detachedRelayArgs.splice(detachedRelayArgs.length - 1, 0, "--add-host", "host.containers.internal:host-gateway");
+    }
+
+    const cleanup = async () => {
+      await runBinary(bin, ["rm", "-f", agentName], { timeoutMs: 10_000 });
+      await runBinary(bin, ["rm", "-f", relayName], { timeoutMs: 10_000 });
+      await runBinary(bin, ["network", "rm", "-f", internalNet], { timeoutMs: 10_000 });
+    };
+
+    const onAbort = () => {
+      void cleanup();
+    };
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      const relayStart = await runBinary(bin, detachedRelayArgs, { timeoutMs: 20_000 });
+      if (relayStart.exitCode !== 0) {
+        throw new Error(`Failed to start relay container ${relayName}: ${relayStart.stderr}`);
+      }
+
+      // Brief readiness pause so relay HTTP listeners bind before agent fetches /broker/context.
+      await new Promise((r) => setTimeout(r, 300));
+
+      const agentArgs = this.buildIsolatedAgentRunArgs({
+        name: agentName,
+        image: params.image,
+        internalNetwork: internalNet,
+        relayHost: relayName,
+        cpus: params.task.sandbox.cpus,
+        memoryMb: params.task.sandbox.memoryMb,
+        pidsLimit: params.task.sandbox.pidsLimit,
+        agentMode: params.agentMode,
+        installId: params.installId,
+        workspaceId: params.workspaceId,
+        taskId: params.task.id,
+        attempt: params.attempt,
+        hasSubscriptionToken: Boolean(params.subscriptionToken),
+        extraEnv: params.extraEnv,
+      });
+
+      const spawnEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        LDCA_TASK_TOKEN: params.taskToken,
+      };
+      if (params.subscriptionToken) {
+        spawnEnv.CLAUDE_CODE_OAUTH_TOKEN = params.subscriptionToken;
+      }
+
+      const res = await runBinary(bin, agentArgs, {
+        timeoutMs: params.task.sandbox.timeoutSec * 1000,
+        env: spawnEnv,
+        onTimeout: cleanup,
+      });
+      return {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        durationMs: Date.now() - started,
+      };
+    } finally {
+      params.signal?.removeEventListener("abort", onAbort);
+      await cleanup();
+    }
+  }
+
   /** Remove stale containers labeled with this LDCA install ID (safe orphan recovery). */
   async cleanupOrphanContainers(installId: string): Promise<number> {
     const bin = await this.getBin();

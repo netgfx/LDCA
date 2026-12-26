@@ -11,6 +11,7 @@ import {
   startDaemonProcess,
 } from "./daemon-client.js";
 import { listDirectories, pickFolderNative } from "./folder-picker.js";
+import { mountWizardRoutes } from "./wizard-routes.js";
 
 export interface UiRouteContext {
   ldcaHome: string;
@@ -379,4 +380,6 @@ export function mountUiRoutes(app: Hono, ctx: UiRouteContext) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
+
+  mountWizardRoutes(app, ctx.ldcaHome);
 }
