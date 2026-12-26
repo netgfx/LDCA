@@ -17,6 +17,7 @@
     "@ldca/runtime": "workspace:*",
     "@ldca/storage": "workspace:*",
     "@ldca/triggers": "workspace:*",
+    "@ldca/ui": "workspace:*",
     "yaml": "^2.7.1"
   }
 }

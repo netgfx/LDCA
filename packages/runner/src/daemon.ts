@@ -1,12 +1,15 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type {
-  BlobStore,
-  HostProbe,
-  ResolvedWorkspaceConfig,
-  RuntimeAdapter,
-  StoredTaskRecord,
-  WorkspaceRecord,
+import {
+  TaskEnvelopeSchema,
+  VerifyConfigSchema,
+  type BlobStore,
+  type HostProbe,
+  type ResolvedWorkspaceConfig,
+  type RuntimeAdapter,
+  type StoredTaskRecord,
+  type WorkspaceRecord,
 } from "@ldca/contracts";
 import {
   AuthSessionManager,
@@ -21,6 +24,7 @@ import {
   loadAndResolveWorkspaceConfig,
   type LoadedDaemonConfig,
 } from "@ldca/triggers";
+import { resolveEventPriority } from "@ldca/triggers/core";
 import { InboxScanner, watchDirectoryHint } from "./inbox-source.js";
 import { WfqScheduler } from "./scheduler.js";
 import {
@@ -29,7 +33,13 @@ import {
   RuntimeCircuitBreaker,
   Semaphore,
 } from "./worker-pool.js";
-import { reloadWorkspace } from "./workspaces.js";
+import {
+  detachWorkspace,
+  reloadWorkspace,
+  resolveWorkspace,
+  setWorkspaceStatus,
+  trustWorkspace,
+} from "./workspaces.js";
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -361,17 +371,290 @@ export class LdcaDaemon {
     }
   }
 
+  private async findTaskWorkspace(
+    workspaceIdHint: string | undefined,
+    taskId: string
+  ): Promise<{ workspace: WorkspaceRecord; task: StoredTaskRecord } | null> {
+    if (workspaceIdHint) {
+      const ws = await resolveWorkspace(this.opts.db, workspaceIdHint);
+      if (!ws) return null;
+      const task = await this.opts.db.forWorkspace(ws.id).getTask(taskId);
+      return task ? { workspace: ws, task } : null;
+    }
+    const all = await this.opts.db.registry.listWorkspaces();
+    for (const ws of all) {
+      const task = await this.opts.db.forWorkspace(ws.id).getTask(taskId);
+      if (task) return { workspace: ws, task };
+    }
+    return null;
+  }
+
+  private async summarizeWorkspace(ws: WorkspaceRecord) {
+    const tasks = await this.opts.db.forWorkspace(ws.id).listTasks({ limit: 500 });
+    let queued = 0;
+    let running = 0;
+    let awaitingReview = 0;
+    for (const t of tasks) {
+      if (t.state === "queued") queued++;
+      else if (t.state === "provisioning" || t.state === "running" || t.state === "verifying") running++;
+      else if (t.state === "awaiting_review") awaitingReview++;
+    }
+    let approvedCaps: unknown = null;
+    try {
+      approvedCaps = JSON.parse(ws.approvedCapsJson);
+    } catch {
+      approvedCaps = null;
+    }
+    return {
+      ...ws,
+      approvedCaps,
+      counts: { queued, running, awaitingReview, total: tasks.length },
+    };
+  }
+
   private buildControlApp() {
+    const { concurrency, runtime } = this.opts.daemon.config;
     return createDaemonControlApp({
       controlToken: this.controlToken,
       getHealth: () => ({
         ok: true,
         service: "ldca-daemon",
+        pid: process.pid,
+        ldcaHome: this.opts.daemon.ldcaHome,
+        runtime: runtime.preferred,
+        controlPort: this.controlPort,
+        hooksPort: this.hooksPort,
         activeRuns: this.activeRuns.size,
+        usedMemoryMb: this.activeRuns.usedMemoryMb,
+        maxGlobal: concurrency.maxGlobal,
+        maxMemoryMb: concurrency.maxMemoryMb,
         circuitBreaker: this.circuitBreaker.state,
         stopping: this.stopping,
       }),
-      listWorkspaces: () => this.opts.db.registry.listWorkspaces(),
+      listWorkspaces: async () => {
+        const list = await this.opts.db.registry.listWorkspaces();
+        return Promise.all(list.map((ws) => this.summarizeWorkspace(ws)));
+      },
+      getWorkspace: async (idOrSlug) => {
+        const ws = await resolveWorkspace(this.opts.db, idOrSlug);
+        if (!ws) return null;
+        const summary = await this.summarizeWorkspace(ws);
+        const snap = ws.activeConfigHash ? this.getConfigSnapshot(ws.id, ws.activeConfigHash) : null;
+        return { workspace: summary, config: snap };
+      },
+      setWorkspaceStatus: async (idOrSlug, status) => {
+        try {
+          const ws = await setWorkspaceStatus(this.opts.db, idOrSlug, status);
+          if (status === "active") queueMicrotask(() => this.dispatchTick());
+          return { ok: true, body: { workspace: await this.summarizeWorkspace(ws) } };
+        } catch (err) {
+          return { ok: false, status: 404, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      trustWorkspace: async (idOrSlug) => {
+        try {
+          const res = await trustWorkspace({ db: this.opts.db, daemon: this.opts.daemon, idOrSlug });
+          this.loadedConfigs.set(res.workspace.id, res.config);
+          queueMicrotask(() => void this.scanAndDispatch());
+          return { ok: true, body: { workspace: await this.summarizeWorkspace(res.workspace) } };
+        } catch (err) {
+          return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      reloadWorkspace: async (idOrSlug) => {
+        try {
+          const res = await reloadWorkspace({ db: this.opts.db, daemon: this.opts.daemon, idOrSlug });
+          if (res.workspace.activeConfigHash) {
+            const snap = this.getConfigSnapshot(res.workspace.id, res.workspace.activeConfigHash);
+            if (snap) this.loadedConfigs.set(res.workspace.id, snap);
+          }
+          return {
+            ok: true,
+            body: {
+              workspace: await this.summarizeWorkspace(res.workspace),
+              status: res.status,
+              expansions: res.expansions,
+              error: res.error,
+            },
+          };
+        } catch (err) {
+          return { ok: false, status: 404, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      detachWorkspace: async (idOrSlug, opts) => {
+        try {
+          const ws = await detachWorkspace({
+            db: this.opts.db,
+            idOrSlug,
+            cancelRunning: opts.cancelRunning,
+            purge: opts.purge,
+          });
+          if (opts.cancelRunning) {
+            for (const run of this.activeRuns.list()) {
+              if (run.workspaceId === ws.id) run.abort.abort();
+            }
+          }
+          const closeWatch = this.watchers.get(ws.id);
+          if (closeWatch) {
+            closeWatch();
+            this.watchers.delete(ws.id);
+          }
+          this.loadedConfigs.delete(ws.id);
+          return { ok: true, body: { workspace: ws, purged: Boolean(opts.purge) } };
+        } catch (err) {
+          return { ok: false, status: 404, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      listTasks: async ({ workspaceId, limit = 100 }) => {
+        if (workspaceId) {
+          const ws = await resolveWorkspace(this.opts.db, workspaceId);
+          if (!ws) return [];
+          const rows = await this.opts.db.forWorkspace(ws.id).listTasks({ limit });
+          return rows.map((t) => ({ ...t, workspaceSlug: ws.slug }));
+        }
+        const allWs = await this.opts.db.registry.listWorkspaces();
+        const combined: Array<StoredTaskRecord & { workspaceSlug: string }> = [];
+        for (const ws of allWs) {
+          const rows = await this.opts.db.forWorkspace(ws.id).listTasks({ limit });
+          for (const t of rows) combined.push({ ...t, workspaceSlug: ws.slug });
+        }
+        combined.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return combined.slice(0, limit);
+      },
+      getTask: async (workspaceId, taskId) => {
+        const found = await this.findTaskWorkspace(workspaceId, taskId);
+        if (!found) return null;
+        const store = this.opts.db.forWorkspace(found.workspace.id);
+        return {
+          task: { ...found.task, workspaceSlug: found.workspace.slug },
+          events: await store.listEvents(found.task.id),
+          artifacts: await store.listArtifacts(found.task.id),
+        };
+      },
+      enqueueTask: async (idOrSlug, body) => {
+        const ws = await resolveWorkspace(this.opts.db, idOrSlug);
+        if (!ws) return { ok: false, status: 404, error: `Unknown workspace: ${idOrSlug}` };
+        if (ws.status !== "active") {
+          return { ok: false, status: 409, error: `Workspace "${ws.slug}" is ${ws.status}` };
+        }
+        const cfg =
+          (ws.activeConfigHash ? this.getConfigSnapshot(ws.id, ws.activeConfigHash) : null) ??
+          this.loadedConfigs.get(ws.id);
+        if (!cfg) {
+          return { ok: false, status: 409, error: `Workspace "${ws.slug}" has no loaded config` };
+        }
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+        if (!title || !prompt) {
+          return { ok: false, status: 400, error: "Both title and prompt are required" };
+        }
+        const agent =
+          typeof body.agent === "string" && body.agent.trim()
+            ? body.agent.trim()
+            : cfg.resolved.defaults.agent;
+        if (!cfg.resolved.agents[agent]) {
+          return { ok: false, status: 400, error: `Unknown agent profile "${agent}"` };
+        }
+        const labels = Array.isArray(body.labels)
+          ? body.labels.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+          : [];
+        const rawPriority = body.priority ?? cfg.resolved.defaults.priority;
+        if (
+          typeof rawPriority !== "number" ||
+          !Number.isInteger(rawPriority) ||
+          rawPriority < 0 ||
+          rawPriority > 9
+        ) {
+          return { ok: false, status: 400, error: "priority must be an integer between 0 and 9" };
+        }
+        const priority = resolveEventPriority(
+          rawPriority,
+          labels,
+          cfg.resolved.labelPriorities,
+          this.opts.daemon.config.labelPriorities
+        );
+        const verifyInput =
+          body.verify && typeof body.verify === "object" && !Array.isArray(body.verify)
+            ? body.verify
+            : cfg.resolved.defaults.verify;
+        const verifyParsed = VerifyConfigSchema.safeParse(verifyInput);
+        if (!verifyParsed.success) {
+          return { ok: false, status: 400, error: verifyParsed.error.message };
+        }
+        const nowMs = Date.now();
+        const taskId = `task_${nowMs.toString(36)}_${randomBytes(4).toString("hex")}`;
+        const idempotencyKey =
+          typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+            ? body.idempotencyKey.trim()
+            : `api:${taskId}`;
+        const envelope = TaskEnvelopeSchema.parse({
+          id: taskId,
+          idempotencyKey,
+          title,
+          prompt,
+          trigger: { source: "api:control", ruleId: "direct-api" },
+          agent,
+          authMode: cfg.resolved.defaults.authMode,
+          sandbox: cfg.resolved.defaults.sandbox,
+          verify: verifyParsed.data,
+          approvalRequired: Boolean(body.approvalRequired),
+          priority,
+          createdAt: new Date(nowMs).toISOString(),
+          metadata: { labels },
+        });
+        const accepted = await this.opts.db.forWorkspace(ws.id).acceptEvent({
+          dedupeKey: idempotencyKey,
+          cooldownMs: 0,
+          nowMs,
+          envelope,
+          configHash: cfg.configHash,
+        });
+        if (!accepted.accepted || !accepted.task) {
+          return { ok: false, status: 409, error: accepted.reason };
+        }
+        queueMicrotask(() => this.dispatchTick());
+        return {
+          ok: true,
+          status: 202,
+          body: { accepted: true, task: { ...accepted.task, workspaceSlug: ws.slug } },
+        };
+      },
+      approveTask: async (workspaceId, taskId) => {
+        const found = await this.findTaskWorkspace(workspaceId, taskId);
+        if (!found) return { ok: false, status: 404, error: "Task not found" };
+        if (found.task.state !== "awaiting_review") {
+          return {
+            ok: false,
+            status: 409,
+            error: `Task state is "${found.task.state}", not awaiting_review`,
+          };
+        }
+        const store = this.opts.db.forWorkspace(found.workspace.id);
+        const ok = await store.transitionTask({
+          taskId: found.task.id,
+          leaseEpoch: found.task.leaseEpoch,
+          allowedFrom: ["awaiting_review"],
+          toState: "completed",
+          message: "Approved by operator",
+        });
+        if (!ok) return { ok: false, status: 409, error: "Task state changed concurrently" };
+        return { ok: true, body: { task: await store.getTask(found.task.id) } };
+      },
+      cancelTask: async (workspaceId, taskId) => {
+        const found = await this.findTaskWorkspace(workspaceId, taskId);
+        if (!found) return { ok: false, status: 404, error: "Task not found" };
+        const store = this.opts.db.forWorkspace(found.workspace.id);
+        const updated = await store.requestCancel(found.task.id, {
+          message: "Cancelled by operator",
+        });
+        if (!updated) return { ok: false, status: 404, error: "Task not found" };
+        for (const run of this.activeRuns.list()) {
+          if (run.taskId === found.task.id && run.workspaceId === found.workspace.id) {
+            run.abort.abort();
+          }
+        }
+        return { ok: true, body: { task: updated } };
+      },
       reloadAll: () => this.refreshWorkspaceRegistry(),
       requestShutdown: () => setTimeout(() => void this.stop(), 50),
     });

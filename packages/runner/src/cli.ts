@@ -21,6 +21,7 @@ import {
 } from "@ldca/gateway";
 import { PodmanRuntimeAdapter } from "@ldca/runtime";
 import { LocalBlobStore, StorageLayout } from "@ldca/storage";
+import { startUiServer } from "@ldca/ui/server";
 import {
   CriteriaEngine,
   getLdcaHome,
@@ -759,6 +760,28 @@ async function cmdAuth() {
   }
 }
 
+async function cmdUi() {
+  const portRaw = getFlagValue(positionals, "--port");
+  const port = portRaw !== undefined ? Number(portRaw) : 4320;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid --port value: ${portRaw}`);
+  }
+  const openBrowser = !positionals.includes("--no-open");
+  const server = await startUiServer({
+    port,
+    openBrowser,
+    ldcaHome: getLdcaHome(),
+    repoRoot: rootDir,
+  });
+  console.log(`LDCA Control UI: ${server.url} (loopback BFF; Ctrl+C to stop)`);
+  const handleExit = async () => {
+    await server.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void handleExit());
+  process.on("SIGTERM", () => void handleExit());
+}
+
 const cmd = positionals[0] ?? "doctor";
 const handlers: Record<string, () => Promise<void>> = {
   doctor: cmdDoctor,
@@ -767,6 +790,7 @@ const handlers: Record<string, () => Promise<void>> = {
   status: cmdStatus,
   up: cmdUp,
   down: cmdDown,
+  ui: cmdUi,
   visual: cmdVisual,
   config: cmdConfig,
   auth: cmdAuth,
