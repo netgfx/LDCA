@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { getAgentAdapter, listAgentAdapters } from "@ldca/agents";
@@ -29,6 +29,7 @@ import {
   readInboxEvents,
   redactFactoryConfig,
 } from "@ldca/triggers";
+import { LdcaDaemon } from "./daemon.js";
 import { executeTask } from "./orchestrator.js";
 import {
   attachWorkspace,
@@ -290,22 +291,108 @@ async function cmdStatus() {
 }
 
 async function cmdUp() {
-  const cfg = await loadConfig();
-  const storage = makeStorage(cfg);
-  await storage.ensureLocalDirs();
-  const { db, blobStore } = openDatabase(storage);
-  const servers = await startSplitServers({ cfg, storage, db, blobStore, brokerBindHost: "127.0.0.1" });
-  console.log(
-    `LDCA Control: http://${cfg.gateway.host}:${servers.controlServer.port} (bearer token in ${path.join(cfg.paths.stateDir, "control.token")})`
-  );
-  console.log(`LDCA Hooks:   http://${cfg.gateway.hooksHost}:${servers.hooksServer.port}`);
-  console.log(`LDCA Broker:  http://127.0.0.1:${servers.brokerServer.port}`);
-  console.log(`Using config: ${cfg.configPath} (Ctrl+C to stop)`);
-  process.on("SIGINT", async () => {
-    await servers.closeAll();
+  // Legacy single-workspace mode when --config is explicitly specified
+  if (explicitConfigPath) {
+    const cfg = await loadConfig();
+    const storage = makeStorage(cfg);
+    await storage.ensureLocalDirs();
+    const { db, blobStore } = openDatabase(storage);
+    const servers = await startSplitServers({ cfg, storage, db, blobStore, brokerBindHost: "127.0.0.1" });
+    console.log(
+      `LDCA Control: http://${cfg.gateway.host}:${servers.controlServer.port} (bearer token in ${path.join(cfg.paths.stateDir, "control.token")})`
+    );
+    console.log(`LDCA Hooks:   http://${cfg.gateway.hooksHost}:${servers.hooksServer.port}`);
+    console.log(`LDCA Broker:  http://127.0.0.1:${servers.brokerServer.port}`);
+    console.log(`Using config: ${cfg.configPath} (Ctrl+C to stop)`);
+    process.on("SIGINT", async () => {
+      await servers.closeAll();
+      db.close();
+      process.exit(0);
+    });
+    return;
+  }
+
+  const daemonCfg = await loadDaemonConfig(getLdcaHome());
+  const { db, blobStore } = openDaemonDb(daemonCfg.ldcaHome);
+  const runtime = new PodmanRuntimeAdapter(daemonCfg.config.runtime.preferred);
+
+  const daemon = new LdcaDaemon({
+    daemon: daemonCfg,
+    db,
+    blobStore,
+    runtime,
+    execute: async ({ task, config, storage, visualSemaphore }) => {
+      const probe = await runtime.probe();
+      await runtime.ensureNetwork(daemonCfg.config.runtime.network);
+      const brokerBindHost = probe.os === "win32" ? probe.gatewayHost : "0.0.0.0";
+      const controlToken = loadOrCreateControlToken(daemonCfg.ldcaHome);
+      const authManager = new AuthSessionManager(db, daemonCfg.ldcaHome, task.workspaceId);
+      const brokerServer = await startGatewayServer(
+        createBrokerApp(
+          db,
+          {
+            config: config.resolved,
+            authManager,
+            blobStore,
+            controlToken,
+            buildCliCommand: (t, p) => getAgentAdapter(p.adapter).buildCliCommand(t, p),
+          },
+          task.workspaceId
+        ),
+        brokerBindHost,
+        0
+      );
+      try {
+        await visualSemaphore.run(() =>
+          executeTask({
+            task,
+            db,
+            blobStore,
+            runtime,
+            storage,
+            hostProbe: probe,
+            image: daemonCfg.config.runtime.images.default ?? "localhost/ldca-base:local",
+            network: daemonCfg.config.runtime.network,
+            cacheVolume: "",
+            gatewayPort: brokerServer.port,
+            config: config.resolved,
+            workspaceId: task.workspaceId,
+          })
+        );
+      } finally {
+        await brokerServer.close();
+      }
+    },
+  });
+
+  await daemon.start();
+  const handleExit = async () => {
+    await daemon.stop();
     db.close();
     process.exit(0);
+  };
+  process.on("SIGINT", () => void handleExit());
+  process.on("SIGTERM", () => void handleExit());
+}
+
+async function cmdDown() {
+  const daemonCfg = await loadDaemonConfig(getLdcaHome());
+  const portPath = path.join(daemonCfg.ldcaHome, "daemon.port");
+  const tokenPath = path.join(daemonCfg.ldcaHome, "control.token");
+  if (!existsSync(portPath) || !existsSync(tokenPath)) {
+    console.log("No running LDCA daemon port/token found.");
+    return;
+  }
+  const port = Number(readFileSync(portPath, "utf8").trim());
+  const token = readFileSync(tokenPath, "utf8").trim();
+  const res = await fetch(`http://${daemonCfg.config.gateway.controlHost}:${port}/daemon/shutdown`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
   });
+  if (!res.ok) {
+    throw new Error(`Daemon shutdown request failed (${res.status}): ${await res.text()}`);
+  }
+  console.log(`Requested graceful shutdown of LDCA daemon on port ${port}.`);
 }
 
 async function cmdVisual() {
@@ -679,6 +766,7 @@ const handlers: Record<string, () => Promise<void>> = {
   "run-once": cmdRunOnce,
   status: cmdStatus,
   up: cmdUp,
+  down: cmdDown,
   visual: cmdVisual,
   config: cmdConfig,
   auth: cmdAuth,

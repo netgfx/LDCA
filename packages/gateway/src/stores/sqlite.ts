@@ -170,12 +170,26 @@ export class SqliteTxRunner {
   }
 }
 
+const WS_INTERNALS = new WeakMap<
+  SqliteWorkspaceStore,
+  { db: DatabaseSync; tx: SqliteTxRunner }
+>();
+
 export class SqliteWorkspaceStore implements WorkspaceStore {
-  constructor(
-    private readonly db: DatabaseSync,
-    private readonly tx: SqliteTxRunner,
-    readonly workspaceId: string
-  ) {}
+  readonly workspaceId: string;
+
+  constructor(db: DatabaseSync, tx: SqliteTxRunner, workspaceId: string) {
+    this.workspaceId = workspaceId;
+    WS_INTERNALS.set(this, { db, tx });
+  }
+
+  private get db(): DatabaseSync {
+    return WS_INTERNALS.get(this)!.db;
+  }
+
+  private get tx(): SqliteTxRunner {
+    return WS_INTERNALS.get(this)!.tx;
+  }
 
   acceptEventSync(params: AcceptEventParams): AcceptEventResult {
     return this.tx.runSync(() => {

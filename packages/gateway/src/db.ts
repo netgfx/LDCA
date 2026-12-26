@@ -5,23 +5,46 @@ import {
   DEFAULT_WORKSPACE_ID,
   SHARED_AUTH_SCOPE,
   type AgentEvent,
+  type AuthVaultStore,
   type StoredArtifactRecord,
   type StoredAuthSessionRecord,
   type StoredTaskRecord,
   type TaskEnvelope,
   type TaskState,
+  type TransitionTaskParams,
+  type WorkspaceRegistryStore,
+  type WorkspaceStore,
 } from "@ldca/contracts";
+
+export interface SyncWorkspaceStore extends WorkspaceStore {
+  appendEventSync(event: AgentEvent, opts?: { attempt?: number }): void;
+  transitionTaskSync(params: TransitionTaskParams): boolean;
+  heartbeatTaskSync(
+    taskId: string,
+    leaseEpoch: number,
+    opts?: { nowMs?: number; leaseDurationMs?: number }
+  ): boolean;
+  getConfigSnapshotSync(hash: string): string | null;
+}
 import type { DedupeStore } from "@ldca/triggers";
 import { runMigrations, type MigrationOptions } from "./migrations.js";
 import {
   createSqliteStores,
   SqliteAuthVaultStore,
-  SqliteWorkspaceRegistryStore,
   SqliteWorkspaceStore,
 } from "./stores/sqlite.js";
 
 export type StoredTask = StoredTaskRecord;
 export type StoredAuthSession = StoredAuthSessionRecord;
+
+const DB_INTERNALS = new WeakMap<
+  FactoryDatabase,
+  {
+    storeFactory: ReturnType<typeof createSqliteStores>;
+    defaultStore: SqliteWorkspaceStore;
+    authVault: SqliteAuthVaultStore;
+  }
+>();
 
 /**
  * Local SQLite database backed by Phase 1 schema migrations and workspace-scoped async stores.
@@ -31,24 +54,23 @@ export type StoredAuthSession = StoredAuthSessionRecord;
  */
 export class FactoryDatabase implements DedupeStore {
   readonly raw: DatabaseSync;
-  readonly registry: SqliteWorkspaceRegistryStore;
-  readonly authVault: SqliteAuthVaultStore;
-  private readonly storeFactory: ReturnType<typeof createSqliteStores>;
-  private readonly defaultStore: SqliteWorkspaceStore;
+  readonly registry: WorkspaceRegistryStore;
+  readonly authVault: AuthVaultStore;
 
   constructor(dbPath: string, opts: MigrationOptions = {}) {
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.raw = new DatabaseSync(dbPath);
     runMigrations(this.raw, opts);
     this.raw.exec("PRAGMA foreign_keys = ON;");
-    this.storeFactory = createSqliteStores(this.raw);
-    this.registry = this.storeFactory.registry;
-    this.authVault = this.storeFactory.authVault;
-    this.defaultStore = this.storeFactory.forWorkspace(DEFAULT_WORKSPACE_ID);
+    const storeFactory = createSqliteStores(this.raw);
+    const defaultStore = storeFactory.forWorkspace(DEFAULT_WORKSPACE_ID);
+    this.registry = storeFactory.registry;
+    this.authVault = storeFactory.authVault;
+    DB_INTERNALS.set(this, { storeFactory, defaultStore, authVault: storeFactory.authVault });
   }
 
-  forWorkspace(workspaceId: string): SqliteWorkspaceStore {
-    return this.storeFactory.forWorkspace(workspaceId);
+  forWorkspace(workspaceId: string): SyncWorkspaceStore {
+    return DB_INTERNALS.get(this)!.storeFactory.forWorkspace(workspaceId);
   }
 
   close(): void {
@@ -56,27 +78,27 @@ export class FactoryDatabase implements DedupeStore {
   }
 
   getLastSeenMs(dedupeKey: string): number | null {
-    return this.defaultStore.getLastSeenMsSync(dedupeKey);
+    return DB_INTERNALS.get(this)!.defaultStore.getLastSeenMsSync(dedupeKey);
   }
 
   markSeen(dedupeKey: string, nowMs: number): void {
-    this.defaultStore.markSeenSync(dedupeKey, nowMs);
+    DB_INTERNALS.get(this)!.defaultStore.markSeenSync(dedupeKey, nowMs);
   }
 
   enqueueTask(envelope: TaskEnvelope): StoredTask {
-    return this.defaultStore.enqueueTaskSync(envelope);
+    return DB_INTERNALS.get(this)!.defaultStore.enqueueTaskSync(envelope);
   }
 
   getTask(id: string): StoredTask | null {
-    return this.defaultStore.getTaskSync(id);
+    return DB_INTERNALS.get(this)!.defaultStore.getTaskSync(id);
   }
 
   listTasks(): StoredTask[] {
-    return this.defaultStore.listTasksSync({ limit: 100 });
+    return DB_INTERNALS.get(this)!.defaultStore.listTasksSync({ limit: 100 });
   }
 
   claimNextQueued(workerId: string): StoredTask | null {
-    return this.defaultStore.claimNextTaskSync(workerId);
+    return DB_INTERNALS.get(this)!.defaultStore.claimNextTaskSync(workerId);
   }
 
   setTaskState(id: string, state: TaskState, message?: string): void {
@@ -101,27 +123,27 @@ export class FactoryDatabase implements DedupeStore {
   }
 
   appendEvent(event: AgentEvent, attempt = 1): void {
-    this.defaultStore.appendEventSync(event, { attempt });
+    DB_INTERNALS.get(this)!.defaultStore.appendEventSync(event, { attempt });
   }
 
   listEvents(taskId: string): AgentEvent[] {
-    return this.defaultStore.listEventsSync(taskId);
+    return DB_INTERNALS.get(this)!.defaultStore.listEventsSync(taskId);
   }
 
   mintTaskToken(taskId: string, attempt = 1, ttlMs?: number): string {
-    return this.defaultStore.mintTokenSync(taskId, { attempt, ttlMs });
+    return DB_INTERNALS.get(this)!.defaultStore.mintTokenSync(taskId, { attempt, ttlMs });
   }
 
   verifyTaskToken(token: string): string | null {
-    return this.defaultStore.verifyTokenSync(token)?.taskId ?? null;
+    return DB_INTERNALS.get(this)!.defaultStore.verifyTokenSync(token)?.taskId ?? null;
   }
 
   verifyTaskTokenDetails(token: string) {
-    return this.defaultStore.verifyTokenSync(token);
+    return DB_INTERNALS.get(this)!.defaultStore.verifyTokenSync(token);
   }
 
   revokeTaskTokens(taskId: string): void {
-    this.defaultStore.revokeTokensSync(taskId);
+    DB_INTERNALS.get(this)!.defaultStore.revokeTokensSync(taskId);
   }
 
   upsertArtifact(params: {
@@ -133,35 +155,35 @@ export class FactoryDatabase implements DedupeStore {
     bytes: number;
     sha256: string;
   }): StoredArtifactRecord {
-    return this.defaultStore.upsertArtifactSync(params);
+    return DB_INTERNALS.get(this)!.defaultStore.upsertArtifactSync(params);
   }
 
   sealArtifacts(taskId: string, attempt: number): number {
-    return this.defaultStore.sealArtifactsSync(taskId, attempt);
+    return DB_INTERNALS.get(this)!.defaultStore.sealArtifactsSync(taskId, attempt);
   }
 
   listArtifacts(taskId: string, attempt?: number): StoredArtifactRecord[] {
-    return this.defaultStore.listArtifactsSync(taskId, attempt);
+    return DB_INTERNALS.get(this)!.defaultStore.listArtifactsSync(taskId, attempt);
   }
 
   getAuthSession(scope: string, name: string): StoredAuthSession | null {
-    return this.authVault.getSessionSync(scope, name);
+    return DB_INTERNALS.get(this)!.authVault.getSessionSync(scope, name);
   }
 
   upsertAuthSession(session: Omit<StoredAuthSession, "version">): number {
-    return this.authVault.upsertSessionSync(session).version;
+    return DB_INTERNALS.get(this)!.authVault.upsertSessionSync(session).version;
   }
 
   compareAndDeleteAuthSession(scope: string, name: string, expectedVersion: number): boolean {
-    return this.authVault.compareAndDeleteSync(scope, name, expectedVersion);
+    return DB_INTERNALS.get(this)!.authVault.compareAndDeleteSync(scope, name, expectedVersion);
   }
 
   deleteAuthSession(scope: string, name: string): boolean {
-    return this.authVault.deleteSessionSync(scope, name);
+    return DB_INTERNALS.get(this)!.authVault.deleteSessionSync(scope, name);
   }
 
   listAuthSessions(scope?: string): StoredAuthSession[] {
-    return this.authVault.listSessionsSync(scope);
+    return DB_INTERNALS.get(this)!.authVault.listSessionsSync(scope);
   }
 }
 

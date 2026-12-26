@@ -27,6 +27,7 @@ export {
   createHooksApp,
   createBrokerApp,
   createGatewayApp,
+  createDaemonControlApp,
   startGatewayServer,
   type GatewayAppOptions,
 } from "./app.js";

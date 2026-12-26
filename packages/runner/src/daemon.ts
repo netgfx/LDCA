@@ -1,0 +1,451 @@
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type {
+  BlobStore,
+  HostProbe,
+  ResolvedWorkspaceConfig,
+  RuntimeAdapter,
+  StoredTaskRecord,
+  WorkspaceRecord,
+} from "@ldca/contracts";
+import {
+  createDaemonControlApp,
+  FactoryDatabase,
+  loadOrCreateControlToken,
+  startGatewayServer,
+} from "@ldca/gateway";
+import type { StorageLayout } from "@ldca/storage";
+import {
+  loadAndResolveWorkspaceConfig,
+  type LoadedDaemonConfig,
+} from "@ldca/triggers";
+import { InboxScanner, watchDirectoryHint } from "./inbox-source.js";
+import { WfqScheduler } from "./scheduler.js";
+import {
+  ActiveRunRegistry,
+  isRuntimeOutageError,
+  RuntimeCircuitBreaker,
+  Semaphore,
+} from "./worker-pool.js";
+import { reloadWorkspace } from "./workspaces.js";
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function acquireSingletonLock(ldcaHome: string): { lockPath: string; release: () => void } {
+  mkdirSync(ldcaHome, { recursive: true });
+  const lockPath = path.join(ldcaHome, "daemon.lock");
+
+  if (existsSync(lockPath)) {
+    const raw = readFileSync(lockPath, "utf8").trim();
+    const existingPid = Number(raw);
+    if (existingPid && isPidAlive(existingPid)) {
+      throw new Error(`LDCA daemon is already running (pid=${existingPid}, lock=${lockPath})`);
+    }
+    // Stale lock from dead process -> recover cleanly.
+    unlinkSync(lockPath);
+  }
+
+  writeFileSync(lockPath, `${process.pid}\n`, { flag: "wx" });
+  return {
+    lockPath,
+    release: () => {
+      try {
+        if (existsSync(lockPath) && readFileSync(lockPath, "utf8").trim() === String(process.pid)) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        // ignore release errors
+      }
+    },
+  };
+}
+
+export interface DaemonExecuteParams {
+  workspace: WorkspaceRecord;
+  task: StoredTaskRecord;
+  config: ResolvedWorkspaceConfig;
+  db: FactoryDatabase;
+  blobStore: BlobStore;
+  storage: StorageLayout;
+  visualSemaphore: Semaphore;
+  signal: AbortSignal;
+}
+
+export interface DaemonOptions {
+  daemon: LoadedDaemonConfig;
+  db: FactoryDatabase;
+  blobStore: BlobStore;
+  runtime?: RuntimeAdapter & { killContainer?: (name: string) => Promise<void> };
+  hostProbe?: HostProbe;
+  pollIntervalMs?: number;
+  heartbeatIntervalMs?: number;
+  stabilityMs?: number;
+  drainTimeoutMs?: number;
+  enableHttp?: boolean;
+  execute?: (params: DaemonExecuteParams) => Promise<void>;
+  onLog?: (msg: string) => void;
+}
+
+export class LdcaDaemon {
+  readonly scheduler: WfqScheduler;
+  readonly scanner: InboxScanner;
+  readonly activeRuns = new ActiveRunRegistry();
+  readonly circuitBreaker = new RuntimeCircuitBreaker();
+  readonly visualSemaphore: Semaphore;
+  readonly controlToken: string;
+
+  private readonly loadedConfigs = new Map<string, ResolvedWorkspaceConfig>();
+  private readonly watchers = new Map<string, () => void>();
+  private readonly log: (msg: string) => void;
+  private lock: { lockPath: string; release: () => void } | null = null;
+  private servers: Array<{ port: number; close: () => Promise<void> }> = [];
+  private pollTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private dispatchTimer: NodeJS.Timeout | null = null;
+  private stopping = false;
+  private controlPort: number | null = null;
+  private inFlightTasks: Promise<void>[] = [];
+
+  constructor(private readonly opts: DaemonOptions) {
+    this.scheduler = new WfqScheduler(opts.db);
+    this.scanner = new InboxScanner(opts.stabilityMs ?? 500);
+    this.visualSemaphore = new Semaphore(opts.daemon.config.concurrency.maxVisual);
+    this.controlToken = loadOrCreateControlToken(opts.daemon.ldcaHome);
+    this.log = opts.onLog ?? ((m) => console.log(`[daemon] ${m}`));
+  }
+
+  get activeControlPort(): number | null {
+    return this.controlPort;
+  }
+
+  getConfigSnapshot(workspaceId: string, configHash: string): ResolvedWorkspaceConfig | null {
+    const raw = this.opts.db.forWorkspace(workspaceId).getConfigSnapshotSync(configHash);
+    if (raw) {
+      try {
+        return JSON.parse(raw) as ResolvedWorkspaceConfig;
+      } catch {
+        return null;
+      }
+    }
+    return this.loadedConfigs.get(workspaceId) ?? null;
+  }
+
+  private async refreshWorkspaceRegistry(): Promise<void> {
+    const all = await this.opts.db.registry.listWorkspaces();
+    const seenIds = new Set<string>();
+    for (const ws of all) {
+      if (!ws.inputDir || ws.status === "detaching") continue;
+      seenIds.add(ws.id);
+
+      const rel = await reloadWorkspace({
+        db: this.opts.db,
+        daemon: this.opts.daemon,
+        idOrSlug: ws.id,
+      });
+      if (rel.workspace.activeConfigHash) {
+        const snap = this.getConfigSnapshot(ws.id, rel.workspace.activeConfigHash);
+        if (snap) {
+          this.loadedConfigs.set(ws.id, snap);
+          if (!this.watchers.has(ws.id)) {
+            this.watchers.set(
+              ws.id,
+              watchDirectoryHint(snap.inboxDir, () => {
+                if (!this.stopping) void this.scanAndDispatch();
+              })
+            );
+          }
+        }
+      }
+      if (rel.status === "pending_trust") {
+        this.log(`Workspace "${ws.slug}" pending trust: ${rel.expansions?.join(", ")}`);
+      } else if (rel.status === "unavailable") {
+        this.log(`Workspace "${ws.slug}" unavailable (${ws.inputDir})`);
+      }
+    }
+
+    for (const [id, close] of this.watchers.entries()) {
+      if (!seenIds.has(id)) {
+        close();
+        this.watchers.delete(id);
+        this.loadedConfigs.delete(id);
+      }
+    }
+  }
+
+  async scanAndDispatch(): Promise<void> {
+    if (this.stopping) return;
+    const all = await this.opts.db.registry.listWorkspaces();
+    for (const ws of all) {
+      if (ws.status !== "active" || !ws.inputDir) continue;
+      let cfg = this.loadedConfigs.get(ws.id);
+      if (!cfg && ws.activeConfigHash) {
+        cfg = this.getConfigSnapshot(ws.id, ws.activeConfigHash) ?? undefined;
+        if (cfg) this.loadedConfigs.set(ws.id, cfg);
+      }
+      if (!cfg) {
+        try {
+          cfg = await loadAndResolveWorkspaceConfig({
+            daemon: this.opts.daemon,
+            inputDir: ws.inputDir,
+            workspaceId: ws.id,
+          });
+          this.loadedConfigs.set(ws.id, cfg);
+        } catch {
+          continue;
+        }
+      }
+      const res = await this.scanner.scanWorkspace({
+        db: this.opts.db,
+        workspace: ws,
+        config: cfg,
+      });
+      if (res && res.accepted.length > 0) {
+        this.log(`Queued ${res.accepted.length} task(s) from "${ws.slug}"`);
+      }
+      if (res && res.quarantined.length > 0) {
+        for (const q of res.quarantined) {
+          this.log(`Quarantined ${ws.slug}/${q.filename}: ${q.error}`);
+        }
+      }
+    }
+    this.dispatchTick();
+  }
+
+  dispatchTick(): void {
+    if (this.stopping || this.circuitBreaker.isOpen()) return;
+    const { maxGlobal, maxMemoryMb } = this.opts.daemon.config.concurrency;
+
+    while (this.activeRuns.size < maxGlobal) {
+      const availableMemoryMb = Math.max(0, maxMemoryMb - this.activeRuns.usedMemoryMb);
+      const claimed = this.scheduler.claimNextFairTask("ldca-daemon", {
+        availableMemoryMb,
+      });
+      if (!claimed) break;
+
+      const { workspace, task } = claimed;
+      const cfg =
+        (task.configHash ? this.getConfigSnapshot(workspace.id, task.configHash) : null) ??
+        this.loadedConfigs.get(workspace.id);
+      if (!cfg) {
+        this.opts.db.forWorkspace(workspace.id).transitionTaskSync({
+          taskId: task.id,
+          leaseEpoch: task.leaseEpoch,
+          allowedFrom: ["provisioning"],
+          toState: "failed",
+          message: `No config snapshot available for task ${task.id}`,
+        });
+        continue;
+      }
+
+      const abort = new AbortController();
+      const containerName = `ldca-agent-${task.id}`;
+      this.activeRuns.register({
+        taskId: task.id,
+        workspaceId: workspace.id,
+        containerName,
+        leaseEpoch: task.leaseEpoch,
+        memoryMb: task.envelope.sandbox.memoryMb,
+        abort,
+      });
+
+      const runPromise = this.runSingleTask(workspace, task, cfg, abort.signal)
+        .finally(() => {
+          this.activeRuns.unregister(task.id);
+          this.inFlightTasks = this.inFlightTasks.filter((p) => p !== runPromise);
+          if (!this.stopping) {
+            queueMicrotask(() => this.dispatchTick());
+          }
+        });
+      this.inFlightTasks.push(runPromise);
+    }
+  }
+
+  private async runSingleTask(
+    workspace: WorkspaceRecord,
+    task: StoredTaskRecord,
+    config: ResolvedWorkspaceConfig,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (!this.opts.execute) {
+      this.opts.db.forWorkspace(workspace.id).transitionTaskSync({
+        taskId: task.id,
+        leaseEpoch: task.leaseEpoch,
+        allowedFrom: ["provisioning"],
+        toState: "failed",
+        message: "Daemon executor not configured",
+      });
+      return;
+    }
+
+    const storage = {
+      rootDir: workspace.inputDir,
+      outputDirName: workspace.outputDir,
+      stateDirName: this.opts.daemon.ldcaHome,
+      inboxDirName: config.inboxDir,
+      stateDir: this.opts.daemon.ldcaHome,
+      dbPath: path.join(this.opts.daemon.ldcaHome, "factory.sqlite"),
+      blobsDir: path.join(this.opts.daemon.ldcaHome, "blobs"),
+      inboxDir: config.inboxDir,
+      getOutputBundleDir: (taskId: string, createdAtIso: string) => {
+        const id6 = workspace.id.replace(/^ws_/, "").slice(-6).toLowerCase();
+        return path.resolve(
+          workspace.outputDir,
+          `${workspace.slug}--${id6}`,
+          createdAtIso.slice(0, 10),
+          taskId
+        );
+      },
+      ensureLocalDirs: async () => {},
+    } as unknown as StorageLayout;
+
+    try {
+      await this.opts.execute({
+        workspace,
+        task,
+        config,
+        db: this.opts.db,
+        blobStore: this.opts.blobStore,
+        storage,
+        visualSemaphore: this.visualSemaphore,
+        signal,
+      });
+      this.circuitBreaker.recordSuccess();
+    } catch (err) {
+      if (isRuntimeOutageError(err)) {
+        const opened = this.circuitBreaker.recordRuntimeFailure();
+        this.scheduler.requeueWithoutAttemptPenalty({
+          workspaceId: workspace.id,
+          taskId: task.id,
+          leaseEpoch: task.leaseEpoch,
+          delayMs: 15_000,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        if (opened) {
+          this.log("Runtime circuit breaker OPENED (pausing claims; attempts preserved)");
+        }
+      } else {
+        this.log(
+          `Task ${task.id} (${workspace.slug}) failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+  }
+
+  private heartbeatTick(): void {
+    const owned = this.activeRuns.ownedTaskIds();
+    for (const run of this.activeRuns.list()) {
+      this.opts.db.forWorkspace(run.workspaceId).heartbeatTaskSync(run.taskId, run.leaseEpoch);
+    }
+    const recovered = this.scheduler.recoverExpiredLeases({ ownedTaskIds: owned });
+    if (recovered.requeued.length > 0 || recovered.deadLettered.length > 0) {
+      this.log(
+        `Lease recovery: requeued=${recovered.requeued.length} dead_lettered=${recovered.deadLettered.length}`
+      );
+    }
+  }
+
+  private buildControlApp() {
+    return createDaemonControlApp({
+      controlToken: this.controlToken,
+      getHealth: () => ({
+        ok: true,
+        service: "ldca-daemon",
+        activeRuns: this.activeRuns.size,
+        circuitBreaker: this.circuitBreaker.state,
+        stopping: this.stopping,
+      }),
+      listWorkspaces: () => this.opts.db.registry.listWorkspaces(),
+      reloadAll: () => this.refreshWorkspaceRegistry(),
+      requestShutdown: () => setTimeout(() => void this.stop(), 50),
+    });
+  }
+
+  async start(): Promise<void> {
+    this.lock = acquireSingletonLock(this.opts.daemon.ldcaHome);
+    const recovered = this.scheduler.recoverExpiredLeases({ ownedTaskIds: new Set() });
+    if (recovered.requeued.length > 0 || recovered.deadLettered.length > 0) {
+      this.log(
+        `Startup recovery: requeued=${recovered.requeued.length} dead_lettered=${recovered.deadLettered.length}`
+      );
+    }
+
+    await this.refreshWorkspaceRegistry();
+
+    if (this.opts.enableHttp !== false) {
+      const { controlHost, controlPort } = this.opts.daemon.config.gateway;
+      const srv = await startGatewayServer(this.buildControlApp(), controlHost, controlPort);
+      this.controlPort = srv.port;
+      this.servers.push(srv);
+      writeFileSync(
+        path.join(this.opts.daemon.ldcaHome, "daemon.port"),
+        `${srv.port}\n`,
+        "utf8"
+      );
+      this.log(
+        `Daemon control API: http://${controlHost}:${srv.port} (token in ${path.join(this.opts.daemon.ldcaHome, "control.token")})`
+      );
+    }
+
+    const pollMs = this.opts.pollIntervalMs ?? 10_000;
+    const heartbeatMs = this.opts.heartbeatIntervalMs ?? 15_000;
+
+    await this.scanAndDispatch();
+    this.pollTimer = setInterval(() => {
+      void this.refreshWorkspaceRegistry().then(() => this.scanAndDispatch());
+    }, pollMs);
+    this.heartbeatTimer = setInterval(() => this.heartbeatTick(), heartbeatMs);
+    this.dispatchTimer = setInterval(() => this.dispatchTick(), 1_000);
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping) return;
+    this.stopping = true;
+
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    if (this.dispatchTimer) clearInterval(this.dispatchTimer);
+    for (const close of this.watchers.values()) close();
+    this.watchers.clear();
+
+    const drainMs = this.opts.drainTimeoutMs ?? 30_000;
+    if (this.inFlightTasks.length > 0) {
+      await Promise.race([
+        Promise.allSettled(this.inFlightTasks),
+        new Promise<void>((r) => setTimeout(r, drainMs)),
+      ]);
+    }
+
+    for (const run of this.activeRuns.list()) {
+      run.abort.abort();
+      if (this.opts.runtime?.killContainer) {
+        await this.opts.runtime.killContainer(run.containerName).catch(() => {});
+      }
+    }
+
+    await Promise.allSettled(this.servers.map((s) => s.close()));
+    this.servers = [];
+    try {
+      this.opts.db.raw.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // ignore if db already closed
+    }
+    const portFile = path.join(this.opts.daemon.ldcaHome, "daemon.port");
+    if (existsSync(portFile)) {
+      try {
+        unlinkSync(portFile);
+      } catch {
+        // ignore
+      }
+    }
+    this.lock?.release();
+    this.lock = null;
+  }
+}
