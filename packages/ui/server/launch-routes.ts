@@ -72,12 +72,32 @@ export function mountLaunchRoutes(
 
     const db = openOfflineDb(ldcaHome);
     const hookSecrets: Record<string, { present: boolean; expiresAt: string | null }> = {};
+    const replyTokens: Record<string, { present: boolean; expiresAt: string | null }> = {};
+    const authSessions: Array<{
+      scope: string;
+      name: string;
+      strategy: string;
+      version: number;
+      expiresAt: string | null;
+    }> = [];
     if (db) {
       try {
         const rows = db.listAuthSessions(ws.id);
         for (const r of rows) {
+          authSessions.push({
+            scope: r.scope,
+            name: r.name,
+            strategy: r.strategy,
+            version: r.version,
+            expiresAt: r.expiresAt,
+          });
           if (r.name.startsWith("hook:")) {
             hookSecrets[r.name.slice("hook:".length)] = {
+              present: true,
+              expiresAt: r.expiresAt,
+            };
+          } else if (r.name.startsWith("notify:")) {
+            replyTokens[r.name.slice("notify:".length)] = {
               present: true,
               expiresAt: r.expiresAt,
             };
@@ -86,6 +106,15 @@ export function mountLaunchRoutes(
       } finally {
         db.close();
       }
+    }
+
+    const agentProfiles: Record<string, { adapter: string; enabled: boolean; baseUrl?: string }> = {};
+    for (const [name, prof] of Object.entries(resolvedCfg.resolved.agents)) {
+      agentProfiles[name] = {
+        adapter: prof.adapter,
+        enabled: prof.enabled !== false,
+        ...(prof.baseUrl ? { baseUrl: prof.baseUrl } : {}),
+      };
     }
 
     const inboxRule = resolvedCfg.resolved.rules.find((r) => r.enabled && r.source === "fs:inbox");
@@ -103,12 +132,15 @@ export function mountLaunchRoutes(
       agents: Object.keys(resolvedCfg.resolved.agents).filter(
         (name) => resolvedCfg.resolved.agents[name]?.enabled !== false
       ),
+      agentProfiles,
+      authSessions,
       allowedInboxAgents: inboxRule?.allowedAgents ?? null,
       builtInLabelPriorities: DEFAULT_LABEL_PRIORITIES,
       daemonLabelPriorities: daemon.labelPriorities,
       workspaceLabelPriorities: resolvedCfg.resolved.labelPriorities,
       hooks: resolvedCfg.hooks,
       hookSecrets,
+      replyTokens,
       rules: resolvedCfg.resolved.rules,
     });
   });
@@ -222,10 +254,22 @@ export function mountLaunchRoutes(
       cooldownMs?: number;
       defaultAgent?: string;
       approvalRequired?: boolean;
+      githubActions?: string[];
     };
     const provider = body.provider ?? "github";
     if (!["github", "gitlab", "generic"].includes(provider)) {
       return c.json({ error: `Unsupported provider "${provider}"` }, 400);
+    }
+    const allowedGhActions = new Set(["labeled", "opened", "edited"]);
+    let githubActions = ["labeled"];
+    if (provider === "github" && body.githubActions !== undefined) {
+      if (!Array.isArray(body.githubActions)) {
+        return c.json({ error: "githubActions must be an array" }, 400);
+      }
+      githubActions = [...new Set(body.githubActions.filter((a) => allowedGhActions.has(String(a))))];
+      if (githubActions.length === 0) {
+        return c.json({ error: "Select at least one GitHub issue action (labeled, opened, or edited)." }, 400);
+      }
     }
     const hookId = slugifyFileSegment(body.hookId?.trim() || provider);
     const targetLabel = body.label?.trim() || "agent-ready";
@@ -269,13 +313,21 @@ export function mountLaunchRoutes(
         ? String((doc.defaults as { agent?: string }).agent ?? "demo-builder")
         : "demo-builder");
 
+    const ghMatch: Record<string, unknown> =
+      githubActions.length === 1 && githubActions[0] === "labeled"
+        ? { action: "labeled", "label.name": targetLabel }
+        : {
+            action: githubActions.length === 1 ? githubActions[0]! : { in: githubActions },
+            "issue.labels": { has: targetLabel },
+          };
+
     const newRule: Record<string, unknown> =
       provider === "github"
         ? {
             id: ruleId,
             enabled: true,
             source: "webhook:github",
-            match: { action: "labeled", "label.name": targetLabel },
+            match: ghMatch,
             dedupeField: "issue.number",
             cooldownMs,
             priority: 3,
@@ -355,7 +407,8 @@ export function mountLaunchRoutes(
     const ws = await resolveWs(ldcaHome, c.req.param("id"));
     if (!ws) return c.json({ error: "Workspace not found" }, 404);
     const body = (await c.req.json().catch(() => ({}))) as { hookId?: string; secret?: string };
-    const hookId = slugifyFileSegment(body.hookId ?? "");
+    const rawHookId = body.hookId?.trim() ?? "";
+    const hookId = rawHookId ? slugifyFileSegment(rawHookId) : "";
     const secret = body.secret?.trim() ?? "";
     if (!hookId || !secret) {
       return c.json({ error: "Both hookId and secret are required" }, 400);
@@ -369,6 +422,79 @@ export function mountLaunchRoutes(
         hookId,
         version: saved.version,
         expiresAt: saved.expiresAt,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  app.post("/api/workspaces/:id/reply-token", async (c) => {
+    const ws = await resolveWs(ldcaHome, c.req.param("id"));
+    if (!ws) return c.json({ error: "Workspace not found" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { provider?: string; token?: string };
+    const provider = body.provider === "gitlab" ? "gitlab" : body.provider === "github" ? "github" : "";
+    const token = body.token?.trim() ?? "";
+    if (!provider || !token) {
+      return c.json({ error: "provider (github|gitlab) and token are required" }, 400);
+    }
+    const db = openOfflineDb(ldcaHome);
+    if (!db) return c.json({ error: "Workspace registry not initialized" }, 404);
+    try {
+      const authManager = new AuthSessionManager(db, ldcaHome, ws.id);
+      const saved = authManager.setToken(`notify:${provider}`, "bearer", token, { scope: ws.id });
+      return c.json({ ok: true, provider, version: saved.version, expiresAt: saved.expiresAt });
+    } finally {
+      db.close();
+    }
+  });
+
+  app.post("/api/workspaces/:id/hook-secret/reveal", async (c) => {
+    const ws = await resolveWs(ldcaHome, c.req.param("id"));
+    if (!ws) return c.json({ error: "Workspace not found" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as { hookId?: string };
+    const rawHookId = body.hookId?.trim() ?? "";
+    if (!rawHookId) {
+      return c.json({ error: "hookId is required" }, 400);
+    }
+    const hookId = slugifyFileSegment(rawHookId);
+    const db = openOfflineDb(ldcaHome);
+    if (!db) {
+      return c.json({ error: `No vault secret saved for hook "${hookId}".` }, 404);
+    }
+    try {
+      const vaultKey = `hook:${hookId}`;
+      const stored = db.getAuthSession(ws.id, vaultKey);
+      if (!stored) {
+        return c.json({ error: `No vault secret saved for hook "${hookId}".` }, 404);
+      }
+      const authManager = new AuthSessionManager(db, ldcaHome, ws.id);
+      const tok = await authManager.getValidToken(
+        {
+          name: vaultKey,
+          enabled: true,
+          mode: "gateway",
+          transport: "http",
+          headers: {},
+          args: [],
+          env: {},
+          allowedTools: [],
+          auth: { strategy: "bearer", refreshSkewSec: 0 },
+        },
+        Date.now(),
+        ws.id
+      );
+      if (!tok || !tok.ok) {
+        return c.json(
+          { error: tok && !tok.ok ? tok.message : `Could not read vault secret for hook "${hookId}".` },
+          500
+        );
+      }
+      c.header("Cache-Control", "no-store");
+      return c.json({
+        ok: true,
+        hookId,
+        secret: tok.token,
+        expiresAt: tok.expiresAt,
       });
     } finally {
       db.close();
@@ -434,15 +560,30 @@ export function mountLaunchRoutes(
 
     const deliveryId = `ldca-ping-${randomUUID()}`;
     const label = body.label?.trim() || "agent-ready";
+    const matchingRule = resolvedCfg.resolved.rules.find(
+      (r) => r.enabled && r.source === hookCfg.source
+    );
+    const ruleAction = matchingRule?.match.action;
+    const ghPingAction =
+      typeof ruleAction === "string"
+        ? ruleAction
+        : ruleAction &&
+            typeof ruleAction === "object" &&
+            !Array.isArray(ruleAction) &&
+            Array.isArray((ruleAction as { in?: unknown[] }).in) &&
+            typeof (ruleAction as { in: unknown[] }).in[0] === "string"
+          ? String((ruleAction as { in: unknown[] }).in[0])
+          : "labeled";
     const samplePayload =
       hookCfg.verifier === "github"
         ? {
-            action: "labeled",
+            action: ghPingAction,
             label: { name: label },
             issue: {
               number: Math.floor(Date.now() % 100_000),
               title: "LDCA UI webhook test ping",
               body: "Signed end-to-end test delivery sent from LDCA Control UI.",
+              labels: [{ name: label }],
             },
           }
         : hookCfg.verifier === "gitlab"
@@ -524,5 +665,43 @@ export function mountLaunchRoutes(
         502
       );
     }
+  });
+
+  app.post("/api/workspaces/:id/write-issue-template", async (c) => {
+    const ws = await resolveWs(ldcaHome, c.req.param("id"));
+    if (!ws) return c.json({ error: "Workspace not found" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      provider?: "github" | "gitlab";
+      content?: string;
+      filename?: string;
+    };
+    const provider = body.provider === "gitlab" ? "gitlab" : "github";
+    const content = typeof body.content === "string" ? body.content : "";
+    if (!content.trim()) return c.json({ error: "Template content is required" }, 400);
+    const defaultName = provider === "gitlab" ? "ldca-task.md" : "ldca-task.yml";
+    const rawName = (body.filename?.trim() || defaultName).replace(/[^a-zA-Z0-9._-]/g, "");
+    const filename = /\.(ya?ml|md)$/i.test(rawName) ? rawName : defaultName;
+
+    const relDir =
+      provider === "gitlab"
+        ? path.join(".gitlab", "issue_templates")
+        : path.join(".github", "ISSUE_TEMPLATE");
+    const templateDir = path.resolve(ws.inputDir, relDir);
+    const targetPath = path.resolve(templateDir, filename);
+    const rel = path.relative(path.resolve(ws.inputDir), targetPath);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      return c.json({ error: "Template path escapes workspace root" }, 400);
+    }
+
+    mkdirSync(templateDir, { recursive: true });
+    const tmpPath = path.join(templateDir, `.ldca-tpl-${randomBytes(5).toString("hex")}.tmp`);
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, targetPath);
+
+    return c.json({
+      ok: true,
+      path: targetPath,
+      relativePath: path.join(relDir, filename).replaceAll("\\", "/"),
+    });
   });
 }

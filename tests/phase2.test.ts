@@ -271,3 +271,80 @@ rules: []
     }
   });
 });
+
+test("workOutputDir is stored separately from logs/artifacts, validated, and migrated cleanly from v2 DBs", async () => {
+  await withTempDir(async (dir) => {
+    const ldcaHome = path.join(dir, "ldca-home");
+    const repoA = path.join(dir, "repo-a");
+    const repoB = path.join(dir, "repo-b");
+    const workOut = path.join(dir, "work-out");
+    const logsOut = path.join(dir, "logs-out");
+    await mkdir(ldcaHome, { recursive: true });
+    await writeFile(path.join(ldcaHome, "daemon.yaml"), "version: 1\n", "utf8");
+
+    // Simulate a pre-migration-003 SQLite DB (authentic v2 schema without workspaces.work_output_dir)
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbPath = path.join(ldcaHome, "factory.sqlite");
+    const seedDb = new FactoryDatabase(dbPath);
+    seedDb.close();
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      ALTER TABLE workspaces DROP COLUMN work_output_dir;
+      DELETE FROM schema_migrations WHERE version = 3;
+      INSERT INTO workspaces (
+        id, slug, input_dir, input_key, output_dir, config_path,
+        active_config_hash, approved_caps_json, status, status_detail,
+        max_concurrent, weight, vtime
+      ) VALUES (
+        'ws_legacy1', 'legacy-ws', 'C:/legacy', 'c:/legacy', 'C:/legacy-logs',
+        'C:/legacy/ldca.yaml', NULL, '{}', 'active', NULL, 1, 1, 0
+      );
+    `);
+    legacy.close();
+
+    const daemon = await loadDaemonConfig(ldcaHome);
+    const db = new FactoryDatabase(dbPath);
+    try {
+      const legacyRow = await db.registry.getWorkspace("ws_legacy1");
+      assert.equal(legacyRow?.slug, "legacy-ws");
+      assert.equal(legacyRow?.workOutputDir ?? null, null);
+
+      await initWorkspaceTemplate(repoA, { name: "alpha" });
+      await initWorkspaceTemplate(repoB, { name: "beta" });
+
+      const attA = await attachWorkspace({
+        db,
+        daemon,
+        inputDir: repoA,
+        outputDir: logsOut,
+        workOutputDir: workOut,
+        slug: "alpha",
+      });
+      assert.equal(attA.workspace.outputDir, path.resolve(logsOut));
+      assert.equal(attA.workspace.workOutputDir, path.resolve(workOut));
+
+      // Preserves existing workOutputDir when omitted, clears when null
+      const kept = await attachWorkspace({ db, daemon, inputDir: repoA, relocate: "alpha", slug: "alpha" });
+      assert.equal(kept.workspace.workOutputDir, path.resolve(workOut));
+      const cleared = await attachWorkspace({ db, daemon, inputDir: repoA, relocate: "alpha", workOutputDir: null, slug: "alpha" });
+      assert.equal(cleared.workspace.workOutputDir, null);
+
+      // Re-set workOutputDir, then verify validation rules
+      await attachWorkspace({ db, daemon, inputDir: repoA, relocate: "alpha", workOutputDir: workOut, slug: "alpha" });
+      await assert.rejects(
+        () => attachWorkspace({ db, daemon, inputDir: repoB, workOutputDir: path.join(repoB, ".ldca-inbox"), slug: "beta" }),
+        /workOutputDir/i
+      );
+      await assert.rejects(
+        () => attachWorkspace({ db, daemon, inputDir: repoB, workOutputDir: path.join(ldcaHome, "vault"), slug: "beta" }),
+        /LDCA_HOME/i
+      );
+      await assert.rejects(
+        () => attachWorkspace({ db, daemon, inputDir: repoB, workOutputDir: path.join(repoA, ".ldca-inbox"), slug: "beta" }),
+        /overlaps/i
+      );
+    } finally {
+      db.close();
+    }
+  });
+});

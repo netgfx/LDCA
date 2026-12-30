@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Columns3,
   FolderSearch,
+  List,
+  MessageCircleQuestion,
   Pause,
   Play,
   RefreshCw,
@@ -23,11 +26,27 @@ import {
 } from "./api";
 import { FolderPickerModal } from "./components/FolderPickerModal";
 import { LaunchView } from "./components/LaunchView";
+import { MemoryView } from "./components/MemoryView";
+import { RecentTasksKanban } from "./components/RecentTasksKanban";
 import { RunsView } from "./components/RunsView";
 import { SettingsView } from "./components/SettingsView";
 import { WizardView } from "./components/WizardView";
+import { DiagnosticCards } from "./components/DiagnosticCards";
+import { diagnoseLdcaIssue } from "./diagnostics";
+import { hasActiveTasks } from "./kanban";
 
-type NavTab = "dashboard" | "wizard" | "launch" | "runs" | "settings";
+type NavTab = "dashboard" | "wizard" | "launch" | "runs" | "memory" | "settings";
+type TasksViewMode = "list" | "kanban";
+
+const TASKS_VIEW_STORAGE_KEY = "ldca.dashboard.tasksView";
+
+function readInitialTasksView(): TasksViewMode {
+  try {
+    return window.localStorage.getItem(TASKS_VIEW_STORAGE_KEY) === "kanban" ? "kanban" : "list";
+  } catch {
+    return "list";
+  }
+}
 
 function shortId(id: string): string {
   const raw = id.replace(/^ws_/, "");
@@ -55,6 +74,8 @@ function statusPillClass(status: string): string {
     case "provisioning":
     case "verifying":
       return "pill pill-signal";
+    case "waiting_for_response":
+      return "pill pill-think";
     default:
       return "pill pill-muted";
   }
@@ -68,14 +89,18 @@ export function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [wsSource, setWsSource] = useState<"daemon" | "offline">("offline");
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [tasksView, setTasksView] = useState<TasksViewMode>(readInitialTasksView);
   const [trustDiffs, setTrustDiffs] = useState<Record<string, TrustDiffResponse>>({});
+  const hasActiveTasksRef = useRef(false);
+  const tabRef = useRef<NavTab>("dashboard");
+  tabRef.current = tab;
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerInfo, setBannerInfo] = useState<string | null>(null);
   const [showLogs, setShowLogs] = useState(false);
 
   const [showFolderTest, setShowFolderTest] = useState(false);
-  const [lastPickedFolder, setLastPickedFolder] = useState<string | null>(null);
+  const [wizardInitialFolder, setWizardInitialFolder] = useState<string | null>(null);
   const [wizardEditWs, setWizardEditWs] = useState<WorkspaceSummary | null>(null);
   const [launchWs, setLaunchWs] = useState<WorkspaceSummary | null>(null);
   const [launchInitialTab, setLaunchInitialTab] = useState<"task" | "webhooks">("task");
@@ -97,6 +122,7 @@ export function App() {
       setWorkspaces(wRes.workspaces);
       setWsSource(wRes.source);
       setTasks(tRes.tasks);
+      hasActiveTasksRef.current = hasActiveTasks(tRes.tasks);
 
       const pending = wRes.workspaces.filter((w) => w.status === "pending_trust");
       if (pending.length > 0) {
@@ -124,20 +150,41 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let timer: number | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delayMs = tabRef.current === "dashboard" && hasActiveTasksRef.current ? 1500 : 5000;
+      timer = window.setTimeout(async () => {
+        await refresh();
+        scheduleNext();
+      }, delayMs);
+    };
+
     void initSession()
       .then((s) => {
+        if (cancelled) return;
         setLdcaHome(s.ldcaHome);
         return refresh();
       })
-      .then(() => {
-        timer = window.setInterval(() => void refresh(), 5000);
-      })
+      .then(() => scheduleNext())
       .catch((err) => setBannerError(err instanceof Error ? err.message : String(err)));
+
     return () => {
-      if (timer) window.clearInterval(timer);
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [refresh]);
+
+  const changeTasksView = (mode: TasksViewMode) => {
+    setTasksView(mode);
+    try {
+      window.localStorage.setItem(TASKS_VIEW_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage quota/privacy mode failures
+    }
+  };
 
   const runAction = async (key: string, fn: () => Promise<void>, successMsg?: string) => {
     setBusyAction(key);
@@ -155,6 +202,7 @@ export function App() {
   };
 
   const pendingWorkspaces = workspaces.filter((w) => w.status === "pending_trust");
+  const waitingTasks = tasks.filter((t) => t.state === "waiting_for_response");
 
   return (
     <div className="mx-auto max-w-[1280px] px-6 py-6">
@@ -178,6 +226,7 @@ export function App() {
               ["dashboard", "Dashboard"],
               ["wizard", "Setup Wizard"],
               ["runs", "Runs"],
+              ["memory", "Memory"],
               ["settings", "Settings"],
             ] as const
           ).map(([id, label]) => (
@@ -185,7 +234,10 @@ export function App() {
               key={id}
               type="button"
               onClick={() => {
-                if (id === "wizard") setWizardEditWs(null);
+                if (id === "wizard") {
+                  setWizardEditWs(null);
+                  setWizardInitialFolder(null);
+                }
                 setTab(id);
               }}
               className={`px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
@@ -256,7 +308,7 @@ export function App() {
                   onClick={() => setShowFolderTest(true)}
                 >
                   <FolderSearch size={13} />
-                  Browse Folders
+                  Open Folder…
                 </button>
                 <button
                   type="button"
@@ -341,9 +393,9 @@ export function App() {
               </div>
             )}
 
-            {lastPickedFolder && (
-              <div className="mt-3 border border-[#b2d1ea] bg-[#e9f2f9] px-3 py-2 text-xs text-[#0f5c99]">
-                Folder picker verified: <span className="font-mono-tech">{lastPickedFolder}</span>
+            {!runtimeProbe?.ok && runtimeProbe?.error && (
+              <div className="mt-3">
+                <DiagnosticCards compact items={diagnoseLdcaIssue(runtimeProbe.error)} />
               </div>
             )}
 
@@ -355,6 +407,51 @@ export function App() {
               </pre>
             )}
           </section>
+
+          {/* Waiting for Response Banner */}
+          {waitingTasks.length > 0 && (
+            <section className="border border-[#cab9f4] bg-[#efeafd] px-4 py-3 text-xs space-y-2">
+              <div className="flex items-center gap-2 font-semibold text-[#4c2889]">
+                <MessageCircleQuestion size={14} />
+                {waitingTasks.length} task{waitingTasks.length === 1 ? "" : "s"} waiting for your response
+              </div>
+              <div className="space-y-1.5">
+                {waitingTasks.slice(0, 5).map((wt) => (
+                  <div
+                    key={wt.id}
+                    className="flex flex-wrap items-center justify-between gap-2 border border-[#d8ccf8] bg-white px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-[#17212b]">
+                        {wt.envelope?.title ?? wt.id}{" "}
+                        <span className="font-mono-tech font-normal text-[11px] text-[#4e5e70]">
+                          ({wt.workspaceSlug ?? "default"} · {wt.id})
+                        </span>
+                      </div>
+                      {wt.openQuestion && (
+                        <div className="truncate text-[11px] text-[#4c2889]">
+                          {wt.openQuestion.question}
+                          {wt.openQuestion.channel !== "local" && wt.openQuestion.mention
+                            ? ` · asked ${wt.openQuestion.mention} on ${wt.openQuestion.channel}`
+                            : ""}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary px-2.5 py-1 text-xs shrink-0"
+                      onClick={() => {
+                        setSelectedRun({ taskId: wt.id, workspaceId: wt.workspaceId });
+                        setTab("runs");
+                      }}
+                    >
+                      Answer Question →
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Pending Trust Banner */}
           {pendingWorkspaces.map((ws) => {
@@ -416,6 +513,7 @@ export function App() {
                 className="btn btn-primary"
                 onClick={() => {
                   setWizardEditWs(null);
+                  setWizardInitialFolder(null);
                   setTab("wizard");
                 }}
               >
@@ -458,7 +556,14 @@ export function App() {
                         </td>
                         <td className="font-mono-tech px-3 py-3 align-top text-[11px] text-[#4e5e70]">
                           <div>q:{ws.counts?.queued ?? 0} r:{ws.counts?.running ?? 0}</div>
-                          <div>rev:{ws.counts?.awaitingReview ?? 0} tot:{ws.counts?.total ?? 0}</div>
+                          <div>
+                            {(ws.counts?.waitingForResponse ?? 0) > 0 && (
+                              <span className="text-[#4c2889] font-semibold mr-1.5">
+                                wait:{ws.counts?.waitingForResponse}
+                              </span>
+                            )}
+                            rev:{ws.counts?.awaitingReview ?? 0} tot:{ws.counts?.total ?? 0}
+                          </div>
                         </td>
                         <td className="px-4 py-3 align-top">
                           <div className="flex flex-wrap justify-end gap-1.5">
@@ -562,11 +667,70 @@ export function App() {
 
           {/* Recent Tasks */}
           <section className="sheet">
-            <div className="border-b border-[#d0d9e2] px-4 py-3">
-              <h2 className="m-0 text-sm font-semibold text-[#17212b]">Recent Tasks</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#d0d9e2] px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="m-0 text-sm font-semibold text-[#17212b]">Recent Tasks</h2>
+                <span className="font-mono-tech text-[11px] text-[#4e5e70]">
+                  {tasksView === "list" && tasks.length > 12
+                    ? `12 of ${tasks.length}`
+                    : `${tasks.length} task${tasks.length === 1 ? "" : "s"}`}
+                </span>
+                {hasActiveTasks(tasks) && (
+                  <span className="pill pill-signal py-0 text-[10px]">
+                    <span
+                      className="kanban-live-dot"
+                      style={{ backgroundColor: "#0f5c99" }}
+                      aria-hidden="true"
+                    />
+                    live · 1.5s
+                  </span>
+                )}
+              </div>
+
+              <div
+                className="inline-flex border border-[#9fb0c2] bg-white p-0.5"
+                role="group"
+                aria-label="Recent Tasks view layout"
+              >
+                <button
+                  type="button"
+                  aria-pressed={tasksView === "list"}
+                  onClick={() => changeTasksView("list")}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                    tasksView === "list"
+                      ? "bg-[#e9f2f9] text-[#0f5c99]"
+                      : "text-[#4e5e70] hover:bg-[#f6f8fa] hover:text-[#17212b]"
+                  }`}
+                >
+                  <List size={12} />
+                  List
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={tasksView === "kanban"}
+                  onClick={() => changeTasksView("kanban")}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                    tasksView === "kanban"
+                      ? "bg-[#e9f2f9] text-[#0f5c99]"
+                      : "text-[#4e5e70] hover:bg-[#f6f8fa] hover:text-[#17212b]"
+                  }`}
+                >
+                  <Columns3 size={12} />
+                  Kanban
+                </button>
+              </div>
             </div>
             {tasks.length === 0 ? (
               <div className="px-6 py-6 text-center text-xs text-[#4e5e70]">No tasks recorded yet.</div>
+            ) : tasksView === "kanban" ? (
+              <RecentTasksKanban
+                tasks={tasks}
+                statusPillClass={statusPillClass}
+                onSelectTask={(t) => {
+                  setSelectedRun({ taskId: t.id, workspaceId: t.workspaceId });
+                  setTab("runs");
+                }}
+              />
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
@@ -602,6 +766,11 @@ export function App() {
                         </td>
                         <td className="px-3 py-2">
                           <span className={statusPillClass(t.state)}>{t.state}</span>
+                          {t.state === "waiting_for_response" && t.openQuestion && (
+                            <div className="mt-1 max-w-xs truncate text-[10px] text-[#4c2889]">
+                              {t.openQuestion.question}
+                            </div>
+                          )}
                         </td>
                         <td className="font-mono-tech px-3 py-2 text-[11px] text-[#4e5e70]">
                           {t.envelope?.agent ?? "—"}
@@ -619,9 +788,12 @@ export function App() {
         </div>
       ) : tab === "wizard" ? (
         <WizardView
+          key={wizardEditWs?.id ?? wizardInitialFolder ?? "new"}
           editWorkspace={wizardEditWs}
+          initialFolder={wizardInitialFolder}
           onFinished={async (ws, openLaunch) => {
             setWizardEditWs(null);
+            setWizardInitialFolder(null);
             await refresh();
             if (openLaunch) {
               setLaunchWs(ws);
@@ -634,6 +806,7 @@ export function App() {
           }}
           onCancel={() => {
             setWizardEditWs(null);
+            setWizardInitialFolder(null);
             setTab("dashboard");
           }}
         />
@@ -648,17 +821,21 @@ export function App() {
         />
       ) : tab === "runs" ? (
         <RunsView workspaces={workspaces} initialTask={selectedRun} />
+      ) : tab === "memory" ? (
+        <MemoryView workspaces={workspaces} />
       ) : (
         <SettingsView />
       )}
 
-      {/* Folder Picker Verification Modal */}
+      {/* Open Folder -> Launch Setup Wizard pre-filled with existing ldca.yaml */}
       {showFolderTest && (
         <FolderPickerModal
-          title="Browse Local Folders"
+          title="Open Project Folder"
           onSelect={(folderPath) => {
-            setLastPickedFolder(folderPath);
             setShowFolderTest(false);
+            setWizardEditWs(null);
+            setWizardInitialFolder(folderPath);
+            setTab("wizard");
           }}
           onClose={() => setShowFolderTest(false)}
         />

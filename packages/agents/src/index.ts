@@ -1,17 +1,45 @@
-import type {
-  AgentAdapter,
-  AgentId,
-  AuthMode,
-  McpServerConfig,
-  ResolvedAgentProfile,
-  TaskEnvelope,
+import {
+  buildQuestionsResumePrompt,
+  type AgentAdapter,
+  type AgentId,
+  type AuthMode,
+  type McpServerConfig,
+  type ResolvedAgentProfile,
+  type TaskEnvelope,
+  type TaskQuestionRecord,
 } from "@ldca/contracts";
+import {
+  MEMORY_HELPER_PATH,
+  buildMemoryHelperSource,
+  buildMemoryInstruction,
+} from "./memory.js";
+import {
+  QUESTION_HELPER_PATH,
+  buildQuestionHelperSource,
+  buildQuestionInstruction,
+} from "./questions.js";
+export {
+  MEMORY_HELPER_PATH,
+  buildMemoryHelperSource,
+  buildMemoryInstruction,
+} from "./memory.js";
+export {
+  QUESTION_HELPER_PATH,
+  buildQuestionHelperSource,
+  buildQuestionInstruction,
+} from "./questions.js";
 
 const RESERVED_ENV_KEYS = new Set([
   "LDCA_GATEWAY_URL",
   "LDCA_TASK_TOKEN",
   "LDCA_AGENT_MODE",
   "CLAUDE_CODE_OAUTH_TOKEN",
+  "LDCA_CODEX_AUTH_JSON",
+  "LDCA_GEMINI_OAUTH_JSON",
+  "LDCA_GEMINI_ACCOUNTS_JSON",
+  "COPILOT_GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
   "GEMINI_API_KEY",
@@ -29,17 +57,21 @@ export interface AgentSessionPlan {
   env: Record<string, string>;
   cliCommand: string[];
   stdinPrompt: string;
+  /** Optional CLI flag (e.g. "-p") when a CLI requires the prompt as a flag argument rather than stdin. */
+  promptArgFlag?: string;
   filesToWrite: SessionFileSpec[];
 }
 
-export function buildComposedSystemPrompt(profile?: ResolvedAgentProfile): string | undefined {
-  if (!profile) return undefined;
+export function buildComposedSystemPrompt(
+  profile?: ResolvedAgentProfile,
+  opts?: { memoryInstruction?: string; questionInstruction?: string }
+): string | undefined {
   const sections: string[] = [];
 
-  if (profile.systemPrompt?.trim()) {
+  if (profile?.systemPrompt?.trim()) {
     sections.push(profile.systemPrompt.trim());
   }
-  if (profile.guardrails.length > 0) {
+  if (profile && profile.guardrails.length > 0) {
     sections.push(
       [
         "## Guardrails",
@@ -47,7 +79,14 @@ export function buildComposedSystemPrompt(profile?: ResolvedAgentProfile): strin
       ].join("\n\n")
     );
   }
-  if (profile.skills.length > 0) {
+  // Place built-in instructions BEFORE skills so long skills cannot truncate them.
+  if (opts?.memoryInstruction?.trim()) {
+    sections.push(opts.memoryInstruction.trim());
+  }
+  if (opts?.questionInstruction?.trim()) {
+    sections.push(opts.questionInstruction.trim());
+  }
+  if (profile && profile.skills.length > 0) {
     sections.push(
       [
         "## Skills",
@@ -118,17 +157,45 @@ export function buildAgentSessionPlan(params: {
   mcps?: McpServerConfig[];
   authMode?: AuthMode;
   gatewayBaseUrl?: string;
+  memory?: { count: number };
+  questionsEnabled?: boolean;
+  answeredQuestions?: readonly TaskQuestionRecord[];
 }): AgentSessionPlan {
   const { task, profile } = params;
   const mcps = params.mcps ?? [];
   const authMode = params.authMode ?? task.authMode ?? "subscription";
   const gatewayBaseUrl = params.gatewayBaseUrl;
-  const composed = buildComposedSystemPrompt(profile);
+  const memoryEnabled = params.memory !== undefined && profile.adapter !== "demo-builder";
+  const questionsEnabled =
+    Boolean(params.questionsEnabled) && profile.adapter !== "demo-builder";
+  const composed = buildComposedSystemPrompt(profile, {
+    ...(memoryEnabled ? { memoryInstruction: buildMemoryInstruction(params.memory!.count) } : {}),
+    ...(questionsEnabled ? { questionInstruction: buildQuestionInstruction() } : {}),
+  });
+  const resumeSuffix =
+    params.answeredQuestions && params.answeredQuestions.length > 0
+      ? buildQuestionsResumePrompt(params.answeredQuestions)
+      : "";
+  const effectivePrompt = resumeSuffix ? `${task.prompt}\n\n${resumeSuffix}` : task.prompt;
   const env: Record<string, string> = {
     ...buildProfileEnv(profile.adapter, profile),
     HOME: "/tmp/ldca-session/home",
   };
   const filesToWrite: SessionFileSpec[] = [];
+  if (memoryEnabled) {
+    filesToWrite.push({
+      path: MEMORY_HELPER_PATH,
+      content: buildMemoryHelperSource(),
+      mode: 0o600,
+    });
+  }
+  if (questionsEnabled) {
+    filesToWrite.push({
+      path: QUESTION_HELPER_PATH,
+      content: buildQuestionHelperSource(),
+      mode: 0o600,
+    });
+  }
   const mcpServers = buildSanitizedMcpMap(mcps, gatewayBaseUrl);
 
   if (profile.adapter === "demo-builder") {
@@ -136,7 +203,7 @@ export function buildAgentSessionPlan(params: {
       adapter: "demo-builder",
       env,
       cliCommand: ["node", "/bootstrap/agent-bootstrap.mjs"],
-      stdinPrompt: task.prompt,
+      stdinPrompt: effectivePrompt,
       filesToWrite,
     };
   }
@@ -176,7 +243,7 @@ export function buildAgentSessionPlan(params: {
       cmd.push("--append-system-prompt-file", sysPath);
     }
     if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
-    return { adapter: "claude-code", env, cliCommand: cmd, stdinPrompt: task.prompt, filesToWrite };
+    return { adapter: "claude-code", env, cliCommand: cmd, stdinPrompt: effectivePrompt, filesToWrite };
   }
 
   if (profile.adapter === "codex-cli") {
@@ -187,12 +254,28 @@ export function buildAgentSessionPlan(params: {
     }
     env.CODEX_HOME = "/tmp/ldca-session/codex";
     const tomlLines: string[] = [];
+    // Top-level keys MUST precede any [table] in TOML.
+    // Container is the security boundary; allow shell tool access to the local relay & LDCA_TASK_TOKEN.
+    if (memoryEnabled) {
+      tomlLines.push(
+        `sandbox_mode = "danger-full-access"`,
+        `approval_policy = "never"`
+      );
+    }
     if (authMode === "gateway-proxy" && gatewayBaseUrl) {
       tomlLines.push(
         `model_provider = "ldca"`,
         `[model_providers.ldca]`,
         `name = "LDCA Broker"`,
-        `base_url = "${gatewayBaseUrl}/broker/llm/openai"`
+        `base_url = "${gatewayBaseUrl}/broker/llm/openai"`,
+        `env_key = "LDCA_TASK_TOKEN"`
+      );
+    }
+    if (memoryEnabled) {
+      tomlLines.push(
+        `[shell_environment_policy]`,
+        `inherit = "all"`,
+        `ignore_default_excludes = true`
       );
     }
     for (const [name, def] of Object.entries(mcpServers)) {
@@ -222,7 +305,92 @@ export function buildAgentSessionPlan(params: {
     }
     if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
     cmd.push("-"); // read prompt from stdin
-    return { adapter: "codex-cli", env, cliCommand: cmd, stdinPrompt: task.prompt, filesToWrite };
+    return { adapter: "codex-cli", env, cliCommand: cmd, stdinPrompt: effectivePrompt, filesToWrite };
+  }
+
+  if (profile.adapter === "antigravity-cli") {
+    filesToWrite.push({
+      path: "/tmp/ldca-session/home/.gemini/config/mcp_config.json",
+      content: JSON.stringify({ mcpServers }, null, 2) + "\n",
+      mode: 0o600,
+    });
+    const agySettings =
+      authMode === "gateway-proxy" ? { modelProvider: "gemini" } : {};
+    filesToWrite.push({
+      path: "/tmp/ldca-session/home/.gemini/antigravity-cli/settings.json",
+      content: JSON.stringify(agySettings, null, 2) + "\n",
+      mode: 0o600,
+    });
+    if (composed) {
+      filesToWrite.push({
+        path: "/tmp/ldca-session/home/.gemini/GEMINI.md",
+        content: composed + "\n",
+        mode: 0o600,
+      });
+    }
+    const cmd = [
+      "agy",
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--dangerously-skip-permissions",
+    ];
+    if (profile.model) cmd.push("--model", profile.model);
+    if (profile.thinkingEffort && profile.thinkingEffort !== "none") {
+      cmd.push("--effort", profile.thinkingEffort);
+    }
+    if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
+    return { adapter: "antigravity-cli", env, cliCommand: cmd, stdinPrompt: effectivePrompt, filesToWrite };
+  }
+
+  if (profile.adapter === "copilot-cli") {
+    filesToWrite.push({
+      path: "/tmp/ldca-session/home/.copilot/mcp-config.json",
+      content: JSON.stringify({ mcpServers }, null, 2) + "\n",
+      mode: 0o600,
+    });
+    if (composed) {
+      filesToWrite.push({
+        path: "/tmp/ldca-session/home/.copilot/instructions.md",
+        content: composed + "\n",
+        mode: 0o600,
+      });
+    }
+    const cmd = ["copilot", "--yolo", "--output-format", "json"];
+    if (profile.model) cmd.push("--model", profile.model);
+    if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
+    const fullPrompt = composed ? `${composed}\n\n[TASK]\n${effectivePrompt}` : effectivePrompt;
+    return {
+      adapter: "copilot-cli",
+      env,
+      cliCommand: cmd,
+      promptArgFlag: "-p",
+      stdinPrompt: fullPrompt,
+      filesToWrite,
+    };
+  }
+
+  if (profile.adapter === "openai-compatible") {
+    if (gatewayBaseUrl) {
+      env.LDCA_LLM_BASE_URL = `${gatewayBaseUrl}/broker/llm/openai`;
+    }
+    if (profile.model) {
+      env.LDCA_LLM_MODEL = profile.model;
+    }
+    if (composed) {
+      filesToWrite.push({
+        path: "/tmp/ldca-session/system-prompt.md",
+        content: composed + "\n",
+        mode: 0o600,
+      });
+    }
+    return {
+      adapter: "openai-compatible",
+      env,
+      cliCommand: ["node", "/bootstrap/agent-bootstrap.mjs"],
+      stdinPrompt: effectivePrompt,
+      filesToWrite,
+    };
   }
 
   // gemini-cli
@@ -239,9 +407,17 @@ export function buildAgentSessionPlan(params: {
     });
   }
   const cmd = ["gemini", "--output-format", "stream-json"];
+  if (memoryEnabled) {
+    const hasApprovalFlag = profile.extraArgs.some(
+      (a) => a === "--approval-mode" || a === "-y" || a === "--yolo"
+    );
+    if (!hasApprovalFlag) {
+      cmd.push("--approval-mode", "yolo");
+    }
+  }
   if (profile.model) cmd.push("-m", profile.model);
   if (profile.extraArgs.length) cmd.push(...profile.extraArgs);
-  return { adapter: "gemini-cli", env, cliCommand: cmd, stdinPrompt: task.prompt, filesToWrite };
+  return { adapter: "gemini-cli", env, cliCommand: cmd, stdinPrompt: effectivePrompt, filesToWrite };
 }
 
 /**
@@ -313,6 +489,56 @@ const ADAPTERS: Record<AgentId, AgentAdapter> = {
       cmd.push(effectivePrompt);
       return cmd;
     },
+  },
+  "antigravity-cli": {
+    id: "antigravity-cli",
+    description: "Google Antigravity CLI (`agy`) in headless print/stream-json mode.",
+    requiresApiKey: true,
+    buildContainerEnv: (_task, profile) => buildProfileEnv("antigravity-cli", profile),
+    buildCliCommand: (task: TaskEnvelope, profile?: ResolvedAgentProfile) => {
+      const composed = buildComposedSystemPrompt(profile);
+      const effectivePrompt = composed
+        ? `[SYSTEM INSTRUCTIONS & GUARDRAILS]\n${composed}\n\n[TASK]\n${task.prompt}`
+        : task.prompt;
+      const cmd = [
+        "agy",
+        "-p",
+        effectivePrompt,
+        "--output-format",
+        "stream-json",
+        "--dangerously-skip-permissions",
+      ];
+      if (profile?.model) cmd.push("--model", profile.model);
+      if (profile?.thinkingEffort && profile.thinkingEffort !== "none") {
+        cmd.push("--effort", profile.thinkingEffort);
+      }
+      if (profile?.extraArgs?.length) cmd.push(...profile.extraArgs);
+      return cmd;
+    },
+  },
+  "copilot-cli": {
+    id: "copilot-cli",
+    description: "GitHub Copilot CLI (`@github/copilot`) in non-interactive JSON mode (fine-grained PAT / OAuth token).",
+    requiresApiKey: true,
+    buildContainerEnv: (_task, profile) => buildProfileEnv("copilot-cli", profile),
+    buildCliCommand: (task: TaskEnvelope, profile?: ResolvedAgentProfile) => {
+      const composed = buildComposedSystemPrompt(profile);
+      const effectivePrompt = composed
+        ? `[SYSTEM INSTRUCTIONS & GUARDRAILS]\n${composed}\n\n[TASK]\n${task.prompt}`
+        : task.prompt;
+      const cmd = ["copilot", "--yolo", "--output-format", "json"];
+      if (profile?.model) cmd.push("--model", profile.model);
+      if (profile?.extraArgs?.length) cmd.push(...profile.extraArgs);
+      cmd.push("-p", effectivePrompt);
+      return cmd;
+    },
+  },
+  "openai-compatible": {
+    id: "openai-compatible",
+    description: "Built-in tool-calling agent loop against any OpenAI-compatible API (Ollama, vLLM, LM Studio, OpenRouter, Groq, etc.) via host broker proxy.",
+    requiresApiKey: false,
+    buildContainerEnv: (_task, profile) => buildProfileEnv("openai-compatible", profile),
+    buildCliCommand: () => ["node", "/bootstrap/agent-bootstrap.mjs"],
   },
 };
 

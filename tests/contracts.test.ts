@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sanitizeArtifactFilename } from "../packages/contracts/src/index.js";
+import { sanitizeArtifactFilename, sanitizeArtifactRelPath } from "../packages/contracts/src/index.js";
 import { CriteriaEngine } from "../packages/triggers/src/index.js";
 
 class MemoryDedupe {
@@ -17,6 +17,24 @@ test("sanitizeArtifactFilename strips path traversal", () => {
   assert.equal(sanitizeArtifactFilename("../../etc/passwd"), "passwd");
   assert.equal(sanitizeArtifactFilename("..\\dir\\page.html"), "page.html");
   assert.throws(() => sanitizeArtifactFilename(".."));
+});
+
+test("sanitizeArtifactRelPath preserves safe nested paths and blocks traversal/device names", () => {
+  assert.equal(
+    sanitizeArtifactRelPath("uncommitted/docs/PROJECT_SUMMARY.md"),
+    "uncommitted/docs/PROJECT_SUMMARY.md"
+  );
+  assert.equal(
+    sanitizeArtifactRelPath("uncommitted\\src\\app\\pets\\[id]\\route.ts"),
+    "uncommitted/src/app/pets/[id]/route.ts"
+  );
+  assert.throws(() => sanitizeArtifactRelPath("../secret.txt"));
+  assert.throws(() => sanitizeArtifactRelPath("uncommitted/../../etc/passwd"));
+  assert.throws(() => sanitizeArtifactRelPath("/abs/path.txt"));
+  assert.throws(() => sanitizeArtifactRelPath("C:\\Windows\\system.ini"));
+  assert.throws(() => sanitizeArtifactRelPath("uncommitted/CON.txt"));
+  assert.throws(() => sanitizeArtifactRelPath("uncommitted/foo:bar"));
+  assert.throws(() => sanitizeArtifactRelPath("uncommitted/file. "));
 });
 
 test("CriteriaEngine matches, deduplicates, and enforces cooldown", () => {

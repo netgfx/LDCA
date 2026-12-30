@@ -70,16 +70,16 @@ function canonicalKey(p: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
+function isSameOrInside(child: string, parent: string): boolean {
+  const kc = canonicalKey(child);
+  const kp = canonicalKey(parent);
+  if (kc === kp) return true;
+  const rel = path.relative(kp, kc);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 function pathsOverlap(a: string, b: string): boolean {
-  const ka = canonicalKey(a);
-  const kb = canonicalKey(b);
-  if (ka === kb) return true;
-  const relAB = path.relative(ka, kb);
-  const relBA = path.relative(kb, ka);
-  return (
-    (relAB !== "" && !relAB.startsWith("..") && !path.isAbsolute(relAB)) ||
-    (relBA !== "" && !relBA.startsWith("..") && !path.isAbsolute(relBA))
-  );
+  return isSameOrInside(a, b) || isSameOrInside(b, a);
 }
 
 async function getGitInfo(dir: string): Promise<{ isGitRepo: boolean; branch: string | null }> {
@@ -87,6 +87,7 @@ async function getGitInfo(dir: string): Promise<{ isGitRepo: boolean; branch: st
   try {
     const { stdout } = await execFileAsync("git", ["-C", dir, "branch", "--show-current"], {
       timeout: 5_000,
+      windowsHide: true,
     });
     return { isGitRepo: true, branch: stdout.trim() || null };
   } catch {
@@ -152,20 +153,30 @@ async function checkPathOverlaps(params: {
   inputDir: string;
   inboxDir: string;
   outputDir: string;
+  workOutputDir?: string | null;
   excludeWorkspaceId?: string;
 }): Promise<string[]> {
   const errors: string[] = [];
+  const defaultRunsDir = path.join(path.resolve(params.ldcaHome), "runs");
   if (pathsOverlap(params.inputDir, params.ldcaHome)) {
     errors.push(`Input folder must not overlap LDCA_HOME (${params.ldcaHome})`);
   }
   if (pathsOverlap(params.inboxDir, params.ldcaHome)) {
     errors.push(`Inbox folder must not overlap LDCA_HOME (${params.ldcaHome})`);
   }
-  if (pathsOverlap(params.outputDir, params.ldcaHome)) {
-    errors.push(`Output folder must not overlap LDCA_HOME (${params.ldcaHome})`);
+  if (pathsOverlap(params.outputDir, params.ldcaHome) && !isSameOrInside(params.outputDir, defaultRunsDir)) {
+    errors.push(`Logs & Artifacts folder must not overlap LDCA_HOME (${params.ldcaHome}) except under ${defaultRunsDir}`);
   }
-  if (pathsOverlap(params.inboxDir, params.outputDir)) {
-    errors.push(`Inbox folder (${params.inboxDir}) must not overlap output folder (${params.outputDir})`);
+  if (isSameOrInside(params.outputDir, params.inboxDir)) {
+    errors.push(`Logs & Artifacts folder (${params.outputDir}) must not be inside or equal to inbox folder (${params.inboxDir})`);
+  }
+  if (params.workOutputDir) {
+    if (pathsOverlap(params.workOutputDir, params.ldcaHome) && !isSameOrInside(params.workOutputDir, defaultRunsDir)) {
+      errors.push(`Work Output folder must not overlap LDCA_HOME (${params.ldcaHome}) except under ${defaultRunsDir}`);
+    }
+    if (isSameOrInside(params.workOutputDir, params.inboxDir)) {
+      errors.push(`Work Output folder (${params.workOutputDir}) must not be inside or equal to inbox folder (${params.inboxDir})`);
+    }
   }
 
   const dbPath = path.join(params.ldcaHome, "factory.sqlite");
@@ -179,11 +190,17 @@ async function checkPathOverlaps(params: {
         if (pathsOverlap(params.inboxDir, otherInbox)) {
           errors.push(`Inbox overlaps workspace "${other.slug}" inbox (${otherInbox})`);
         }
-        if (pathsOverlap(params.inboxDir, other.outputDir)) {
+        if (isSameOrInside(other.outputDir, params.inboxDir)) {
           errors.push(`Inbox overlaps workspace "${other.slug}" output (${other.outputDir})`);
         }
-        if (pathsOverlap(params.outputDir, otherInbox)) {
-          errors.push(`Output overlaps workspace "${other.slug}" inbox (${otherInbox})`);
+        if (isSameOrInside(params.outputDir, otherInbox)) {
+          errors.push(`Logs & Artifacts folder overlaps workspace "${other.slug}" inbox (${otherInbox})`);
+        }
+        if (other.workOutputDir && isSameOrInside(other.workOutputDir, params.inboxDir)) {
+          errors.push(`Inbox overlaps workspace "${other.slug}" Work Output folder (${other.workOutputDir})`);
+        }
+        if (params.workOutputDir && isSameOrInside(params.workOutputDir, otherInbox)) {
+          errors.push(`Work Output folder overlaps workspace "${other.slug}" inbox (${otherInbox})`);
         }
       }
     } finally {
@@ -296,6 +313,19 @@ function previewValidateWorkspaceConfig(params: {
         assertSafeRelativePath(prof.systemPromptFile);
       } catch (err) {
         errors.push(`agents.${name}.systemPromptFile: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (prof.baseUrl) {
+      let parsedHost = "";
+      try {
+        parsedHost = new URL(prof.baseUrl).hostname.toLowerCase();
+      } catch {
+        errors.push(`agents.${name}.baseUrl: invalid URL "${prof.baseUrl}"`);
+      }
+      if (parsedHost && !grantedEgress.has(parsedHost)) {
+        errors.push(
+          `agents.${name}.baseUrl host "${parsedHost}" is not in daemon grants.egressAllowlist`
+        );
       }
     }
   }
@@ -429,6 +459,7 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
     const body = (await c.req.json().catch(() => ({}))) as {
       inputDir?: string;
       outputDir?: string;
+      workOutputDir?: string | null;
       excludeWorkspaceId?: string;
     };
     const rawInput = body.inputDir?.trim();
@@ -477,18 +508,27 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
         : alreadyAttached?.outputDir ||
           (typeof existingConfig?.outputDir === "string"
             ? path.resolve(absInput, existingConfig.outputDir)
-            : path.join(path.dirname(absInput), "ldca-output"));
+            : path.join(path.resolve(ldcaHome), "runs"));
+
+    const workOutputOverride =
+      body.workOutputDir === null
+        ? null
+        : body.workOutputDir?.trim()
+          ? path.resolve(body.workOutputDir.trim())
+          : alreadyAttached?.workOutputDir ?? null;
 
     const overlapErrors = await checkPathOverlaps({
       ldcaHome,
       inputDir: absInput,
       inboxDir: path.resolve(absInput, inboxRel),
       outputDir: suggestedOutputDir,
+      workOutputDir: workOutputOverride,
       excludeWorkspaceId: body.excludeWorkspaceId ?? alreadyAttached?.id,
     });
 
     return c.json({
       inputDir: absInput,
+      defaultRunsDir: path.join(path.resolve(ldcaHome), "runs"),
       suggestedSlug: alreadyAttached?.slug ?? (typeof existingConfig?.name === "string" ? slugify(existingConfig.name) : slugify(path.basename(absInput))),
       suggestedOutputDir,
       isGitRepo: git.isGitRepo,
@@ -522,6 +562,7 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
     const body = (await c.req.json().catch(() => ({}))) as {
       inputDir?: string;
       outputDir?: string;
+      workOutputDir?: string | null;
       maxConcurrent?: number;
       format?: "yaml" | "json";
       config?: unknown;
@@ -552,12 +593,20 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
           errors.push(`Resource "${p}": ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      if (body.outputDir?.trim()) {
+      const effectiveOut = body.outputDir?.trim()
+        ? path.resolve(body.outputDir.trim())
+        : path.join(path.resolve(ldcaHome), "runs");
+      const effectiveWorkOut =
+        body.workOutputDir === null || !body.workOutputDir?.trim()
+          ? null
+          : path.resolve(body.workOutputDir.trim());
+      if (body.outputDir?.trim() || effectiveWorkOut) {
         const ov = await checkPathOverlaps({
           ldcaHome,
           inputDir: absInput,
           inboxDir: path.resolve(absInput, res.config.inboxDir),
-          outputDir: path.resolve(body.outputDir.trim()),
+          outputDir: effectiveOut,
+          workOutputDir: effectiveWorkOut,
           excludeWorkspaceId: body.excludeWorkspaceId,
         });
         errors.push(...ov);
@@ -584,6 +633,7 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
     const body = (await c.req.json().catch(() => ({}))) as {
       inputDir?: string;
       outputDir?: string;
+      workOutputDir?: string | null;
       slug?: string;
       maxConcurrent?: number;
       format?: "yaml" | "json";
@@ -592,12 +642,18 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
     };
     const { daemon, error } = await loadSafeDaemonConfig(ldcaHome);
     if (!daemon) return c.json({ error: error ?? "Failed to load daemon config" }, 500);
-    if (!body.inputDir?.trim() || !body.outputDir?.trim()) {
-      return c.json({ error: "Both inputDir and outputDir are required" }, 400);
+    if (!body.inputDir?.trim()) {
+      return c.json({ error: "inputDir is required" }, 400);
     }
 
     const absInput = path.resolve(body.inputDir.trim());
-    const absOutput = path.resolve(body.outputDir.trim());
+    const absOutput = body.outputDir?.trim()
+      ? path.resolve(body.outputDir.trim())
+      : path.join(path.resolve(ldcaHome), "runs");
+    const absWorkOutput =
+      body.workOutputDir === null || !body.workOutputDir?.trim()
+        ? null
+        : path.resolve(body.workOutputDir.trim());
     if (!existsSync(absInput) || !statSync(absInput).isDirectory()) {
       return c.json({ error: `Input directory does not exist: ${absInput}` }, 400);
     }
@@ -640,6 +696,7 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
         inputDir: absInput,
         inboxDir: inboxAbs,
         outputDir: absOutput,
+        workOutputDir: absWorkOutput,
         excludeWorkspaceId: targetId,
       });
       if (overlapErrors.length > 0) {
@@ -694,6 +751,7 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
         inputDir: absInput,
         inputKey,
         outputDir: absOutput,
+        workOutputDir: absWorkOutput,
         configPath: loaded.configPath,
         activeConfigHash: loaded.configHash,
         approvedCapsJson: JSON.stringify(loaded.capabilities),
@@ -761,6 +819,15 @@ export function mountWizardRoutes(app: Hono, ldcaHome: string) {
     }
     if (body.expiresInSec !== undefined && (!Number.isFinite(body.expiresInSec) || body.expiresInSec <= 0)) {
       return c.json({ error: "expiresInSec must be a positive number" }, 400);
+    }
+    if (name.includes("copilot") && token.startsWith("ghp_")) {
+      return c.json(
+        {
+          error:
+            'Classic PATs ("ghp_...") are rejected by GitHub Copilot CLI. Use a fine-grained PAT ("github_pat_...") with "Copilot Requests" permission or `gh auth token`.',
+        },
+        400
+      );
     }
     const db = openOrCreateDaemonDb(ldcaHome);
     try {

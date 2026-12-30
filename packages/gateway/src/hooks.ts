@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  hasQuestionMarker,
   RawTriggerEventSchema,
   type ResolvedWorkspaceConfig,
   type WorkspaceRegistryStore,
@@ -7,6 +8,7 @@ import {
 } from "@ldca/contracts";
 import {
   buildEnvelopeForRule,
+  getByPath,
   matchTriggerRules,
   sha256Hex,
 } from "@ldca/triggers/core";
@@ -27,6 +29,16 @@ export interface MultiWorkspaceHooksOptions {
   getHookSecret: (workspaceId: string, hookId: string) => Promise<string | null>;
   isDraining?: () => boolean;
   onAccepted?: (workspaceId: string, taskId: string) => void;
+  onIssueComment?: (params: {
+    workspaceId: string;
+    provider: "github" | "gitlab";
+    repoOrProject: string;
+    issueNumber: number;
+    commentBody: string;
+    authorLogin: string | null;
+    authorAssociation: string | null;
+    deliveryId: string;
+  }) => Promise<{ answered: boolean; questionId?: string; taskId?: string; reason?: string }>;
   nowMs?: () => number;
 }
 
@@ -105,6 +117,102 @@ export function createMultiWorkspaceHooksApp(opts: MultiWorkspaceHooksOptions): 
     const bodySha256 = await sha256BytesHex(rawBody);
     const deliveryId = sigCheck.deliveryId ?? bodySha256;
     const nowMs = getNow();
+
+    // Check whether this verified webhook is a GitHub/GitLab reply to an open agent question.
+    if (opts.onIssueComment) {
+      let commentEvent: {
+        provider: "github" | "gitlab";
+        repoOrProject: string;
+        issueNumber: number;
+        commentBody: string;
+        authorLogin: string | null;
+        authorAssociation: string | null;
+      } | null = null;
+
+      if (hookCfg.source === "webhook:github") {
+        const action = payload.action;
+        const commentBody = getByPath(payload, "comment.body");
+        const repoFull = getByPath(payload, "repository.full_name");
+        const issueNum = getByPath(payload, "issue.number");
+        if (
+          action === "created" &&
+          typeof commentBody === "string" &&
+          typeof repoFull === "string" &&
+          typeof issueNum === "number" &&
+          Number.isInteger(issueNum) &&
+          issueNum > 0
+        ) {
+          const login = getByPath(payload, "comment.user.login");
+          const assoc = getByPath(payload, "comment.author_association");
+          commentEvent = {
+            provider: "github",
+            repoOrProject: repoFull,
+            issueNumber: issueNum,
+            commentBody: commentBody.trim(),
+            authorLogin: typeof login === "string" ? login.trim() : null,
+            authorAssociation: typeof assoc === "string" ? assoc.trim() : null,
+          };
+        }
+      } else if (hookCfg.source === "webhook:gitlab") {
+        const kind = payload.object_kind;
+        const noteableType = getByPath(payload, "object_attributes.noteable_type");
+        const noteBody = getByPath(payload, "object_attributes.note");
+        const issueIid = getByPath(payload, "issue.iid");
+        const pathNs = getByPath(payload, "project.path_with_namespace");
+        const projectId = getByPath(payload, "project.id");
+        const repoOrProject =
+          typeof pathNs === "string" && pathNs.trim()
+            ? pathNs.trim()
+            : typeof projectId === "number" || typeof projectId === "string"
+              ? String(projectId)
+              : "";
+        if (
+          kind === "note" &&
+          noteableType === "Issue" &&
+          typeof noteBody === "string" &&
+          repoOrProject &&
+          typeof issueIid === "number" &&
+          Number.isInteger(issueIid) &&
+          issueIid > 0
+        ) {
+          const login = getByPath(payload, "user.username");
+          commentEvent = {
+            provider: "gitlab",
+            repoOrProject,
+            issueNumber: issueIid,
+            commentBody: noteBody.trim(),
+            authorLogin: typeof login === "string" ? login.trim() : null,
+            authorAssociation: null,
+          };
+        }
+      }
+
+      if (commentEvent) {
+        if (!commentEvent.commentBody || hasQuestionMarker(commentEvent.commentBody)) {
+          return c.json({ accepted: false, reason: "ignored LDCA question marker or empty comment" }, 202);
+        }
+        const replyRes = await opts.onIssueComment({
+          workspaceId: ws.id,
+          ...commentEvent,
+          deliveryId,
+        });
+        if (replyRes.answered && replyRes.taskId) {
+          opts.onAccepted?.(ws.id, replyRes.taskId);
+          return c.json(
+            {
+              accepted: true,
+              questionAnswered: true,
+              questionId: replyRes.questionId,
+              taskId: replyRes.taskId,
+            },
+            202
+          );
+        }
+        if (replyRes.reason) {
+          return c.json({ accepted: false, reason: replyRes.reason }, 202);
+        }
+      }
+    }
 
     const rawEvent = RawTriggerEventSchema.parse({
       id: `hook_${ws.id}_${deliveryId.slice(0, 12)}`,

@@ -2,7 +2,10 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
+  buildRestartTaskEnvelope,
   TaskEnvelopeSchema,
+  TaskQuestionAnswerInputSchema,
+  TaskRestartRequestSchema,
   VerifyConfigSchema,
   type BlobStore,
   type HostProbe,
@@ -14,9 +17,11 @@ import {
 import {
   AuthSessionManager,
   createDaemonControlApp,
+  createMemoryProvider,
   createMultiWorkspaceHooksApp,
   FactoryDatabase,
   loadOrCreateControlToken,
+  MemoryService,
   startGatewayServer,
 } from "@ldca/gateway";
 import type { StorageLayout } from "@ldca/storage";
@@ -127,6 +132,7 @@ export class LdcaDaemon {
   private hooksPort: number | null = null;
   private inFlightTasks: Promise<void>[] = [];
   private readonly authManager: AuthSessionManager;
+  private readonly memoryService: MemoryService;
 
   constructor(private readonly opts: DaemonOptions) {
     this.scheduler = new WfqScheduler(opts.db);
@@ -134,6 +140,15 @@ export class LdcaDaemon {
     this.visualSemaphore = new Semaphore(opts.daemon.config.concurrency.maxVisual);
     this.controlToken = loadOrCreateControlToken(opts.daemon.ldcaHome);
     this.authManager = new AuthSessionManager(opts.db, opts.daemon.ldcaHome);
+    const memCfg = opts.daemon.config.memory;
+    this.memoryService = new MemoryService({
+      provider: createMemoryProvider(memCfg.provider, { factoryDb: opts.db }),
+      enabled: memCfg.enabled,
+      allowShared: memCfg.allowShared,
+      trustedTriggers: memCfg.trustedTriggers,
+      limits: memCfg.limits,
+      auditSink: (workspaceId) => opts.db.forWorkspace(workspaceId),
+    });
     this.log = opts.onLog ?? ((m) => console.log(`[daemon] ${m}`));
   }
 
@@ -393,10 +408,12 @@ export class LdcaDaemon {
     const tasks = await this.opts.db.forWorkspace(ws.id).listTasks({ limit: 500 });
     let queued = 0;
     let running = 0;
+    let waitingForResponse = 0;
     let awaitingReview = 0;
     for (const t of tasks) {
       if (t.state === "queued") queued++;
       else if (t.state === "provisioning" || t.state === "running" || t.state === "verifying") running++;
+      else if (t.state === "waiting_for_response") waitingForResponse++;
       else if (t.state === "awaiting_review") awaitingReview++;
     }
     let approvedCaps: unknown = null;
@@ -408,7 +425,7 @@ export class LdcaDaemon {
     return {
       ...ws,
       approvedCaps,
-      counts: { queued, running, awaitingReview, total: tasks.length },
+      counts: { queued, running, waitingForResponse, awaitingReview, total: tasks.length },
     };
   }
 
@@ -506,17 +523,27 @@ export class LdcaDaemon {
         }
       },
       listTasks: async ({ workspaceId, limit = 100 }) => {
+        const attachQuestion = (wsId: string, wsSlug: string, t: StoredTaskRecord) => {
+          const openQ = t.state === "waiting_for_response"
+            ? this.opts.db.questions.getOpenQuestionForTask(wsId, t.id)
+            : null;
+          return {
+            ...t,
+            workspaceSlug: wsSlug,
+            ...(openQ ? { openQuestion: openQ } : {}),
+          };
+        };
         if (workspaceId) {
           const ws = await resolveWorkspace(this.opts.db, workspaceId);
           if (!ws) return [];
           const rows = await this.opts.db.forWorkspace(ws.id).listTasks({ limit });
-          return rows.map((t) => ({ ...t, workspaceSlug: ws.slug }));
+          return rows.map((t) => attachQuestion(ws.id, ws.slug, t));
         }
         const allWs = await this.opts.db.registry.listWorkspaces();
-        const combined: Array<StoredTaskRecord & { workspaceSlug: string }> = [];
+        const combined: Array<Record<string, unknown> & { updatedAt: string }> = [];
         for (const ws of allWs) {
           const rows = await this.opts.db.forWorkspace(ws.id).listTasks({ limit });
-          for (const t of rows) combined.push({ ...t, workspaceSlug: ws.slug });
+          for (const t of rows) combined.push(attachQuestion(ws.id, ws.slug, t));
         }
         combined.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return combined.slice(0, limit);
@@ -529,7 +556,48 @@ export class LdcaDaemon {
           task: { ...found.task, workspaceSlug: found.workspace.slug },
           events: await store.listEvents(found.task.id),
           artifacts: await store.listArtifacts(found.task.id),
+          questions: this.opts.db.questions.listQuestionsForTask(found.workspace.id, found.task.id),
         };
+      },
+      listQuestions: async (workspaceId) => {
+        if (workspaceId) {
+          const ws = await resolveWorkspace(this.opts.db, workspaceId);
+          return ws ? this.opts.db.questions.listOpenQuestions(ws.id) : [];
+        }
+        return this.opts.db.questions.listOpenQuestions();
+      },
+      answerTask: async (workspaceId, taskId, body) => {
+        const parsed = TaskQuestionAnswerInputSchema.safeParse(body);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            status: 400,
+            error: parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
+          };
+        }
+        const found = await this.findTaskWorkspace(workspaceId, taskId);
+        if (!found) return { ok: false, status: 404, error: "Task not found" };
+        if (found.task.state !== "waiting_for_response") {
+          return {
+            ok: false,
+            status: 409,
+            error: `Task state is "${found.task.state}", not waiting_for_response`,
+          };
+        }
+        const answered = this.opts.db.questions.answerAndRequeueTask({
+          workspaceId: found.workspace.id,
+          taskId: found.task.id,
+          questionId: parsed.data.questionId,
+          answer: parsed.data.answer,
+          answeredBy: parsed.data.answeredBy ?? "operator",
+          answerSource: "api",
+        });
+        if (!answered) {
+          return { ok: false, status: 409, error: "No open question found for this task" };
+        }
+        queueMicrotask(() => this.dispatchTick());
+        const updatedTask = await this.opts.db.forWorkspace(found.workspace.id).getTask(found.task.id);
+        return { ok: true, body: { ok: true, question: answered, task: updatedTask } };
       },
       enqueueTask: async (idOrSlug, body) => {
         const ws = await resolveWorkspace(this.opts.db, idOrSlug);
@@ -655,6 +723,90 @@ export class LdcaDaemon {
         }
         return { ok: true, body: { task: updated } };
       },
+      restartTask: async (workspaceId, taskId, body) => {
+        const parsed = TaskRestartRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          return {
+            ok: false,
+            status: 400,
+            error: parsed.error.issues
+              .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+              .join("; "),
+          };
+        }
+        const overrides = parsed.data;
+        const found = await this.findTaskWorkspace(workspaceId, taskId);
+        if (!found) return { ok: false, status: 404, error: "Task not found" };
+        const { workspace: ws, task: source } = found;
+        if (ws.status !== "active") {
+          return { ok: false, status: 409, error: `Workspace "${ws.slug}" is ${ws.status}` };
+        }
+        const targetHash = overrides.useLatestConfig
+          ? ws.activeConfigHash ?? source.configHash
+          : source.configHash || ws.activeConfigHash;
+        const cfg =
+          (targetHash ? this.getConfigSnapshot(ws.id, targetHash) : null) ??
+          this.loadedConfigs.get(ws.id);
+        if (!cfg) {
+          return { ok: false, status: 409, error: `Workspace "${ws.slug}" has no loaded config` };
+        }
+        const chosenAgent = overrides.agent?.trim() || source.envelope.agent;
+        if (!cfg.resolved.agents[chosenAgent]) {
+          return {
+            ok: false,
+            status: 400,
+            error: `Unknown agent profile "${chosenAgent}" in workspace "${ws.slug}"`,
+          };
+        }
+        const nowMs = Date.now();
+        const newTaskId = `task_${nowMs.toString(36)}_${randomBytes(4).toString("hex")}`;
+        const envelope = buildRestartTaskEnvelope({
+          source,
+          overrides,
+          newTaskId,
+          nowMs,
+          resolvedDefaults: cfg.resolved.defaults,
+        });
+        const store = this.opts.db.forWorkspace(ws.id);
+        const accepted = await store.acceptEvent({
+          dedupeKey: envelope.idempotencyKey,
+          cooldownMs: 0,
+          nowMs,
+          envelope,
+          configHash: cfg.configHash,
+        });
+        if (!accepted.accepted || !accepted.task) {
+          return { ok: false, status: 409, error: accepted.reason };
+        }
+        await store.appendEvent(
+          {
+            ts: new Date(nowMs).toISOString(),
+            taskId: accepted.task.id,
+            source: "gateway",
+            kind: "info",
+            message: `Restarted from ${source.id} (agent=${chosenAgent}, config=${overrides.useLatestConfig ? "latest" : "pinned"})`,
+            data: {
+              restartedFromTaskId: source.id,
+              restartRootTaskId: envelope.metadata.restartRootTaskId,
+              agent: chosenAgent,
+              useLatestConfig: overrides.useLatestConfig,
+            },
+          },
+          { attempt: 1 }
+        );
+        queueMicrotask(() => this.dispatchTick());
+        return {
+          ok: true,
+          status: 202,
+          body: {
+            accepted: true,
+            restartedFromTaskId: source.id,
+            task: { ...accepted.task, workspaceSlug: ws.slug },
+          },
+        };
+      },
+      memoryService: this.memoryService,
+      resolveWorkspaceScope: async (idOrSlug) => (await resolveWorkspace(this.opts.db, idOrSlug))?.id ?? null,
       reloadAll: () => this.refreshWorkspaceRegistry(),
       requestShutdown: () => setTimeout(() => void this.stop(), 50),
     });
@@ -702,6 +854,39 @@ export class LdcaDaemon {
         },
         isDraining: () => this.stopping,
         onAccepted: () => queueMicrotask(() => this.dispatchTick()),
+        onIssueComment: async ({ workspaceId, provider, repoOrProject, issueNumber, commentBody, authorLogin, authorAssociation }) => {
+          const openQ = this.opts.db.questions.findOpenForIssue(
+            workspaceId,
+            provider,
+            repoOrProject,
+            issueNumber
+          );
+          if (!openQ) return { answered: false };
+
+          const expectedCreator = openQ.externalRef?.creatorLogin?.toLowerCase();
+          const actualAuthor = authorLogin?.toLowerCase();
+          const trustedAssoc =
+            provider === "github" &&
+            authorAssociation !== null &&
+            ["OWNER", "MEMBER", "COLLABORATOR"].includes(authorAssociation.toUpperCase());
+          if (expectedCreator && actualAuthor !== expectedCreator && !trustedAssoc) {
+            return {
+              answered: false,
+              reason: `Ignored reply from @${authorLogin ?? "unknown"} (awaiting creator @${openQ.externalRef?.creatorLogin})`,
+            };
+          }
+
+          const answered = this.opts.db.questions.answerAndRequeueTask({
+            workspaceId,
+            taskId: openQ.taskId,
+            questionId: openQ.id,
+            answer: commentBody,
+            answeredBy: authorLogin ? `@${authorLogin}` : provider,
+            answerSource: provider,
+          });
+          if (!answered) return { answered: false };
+          return { answered: true, questionId: answered.id, taskId: answered.taskId };
+        },
       });
       const hooksSrv = await startGatewayServer(hooksApp, hooksHost, hooksPort);
       this.hooksPort = hooksSrv.port;

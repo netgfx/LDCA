@@ -187,7 +187,7 @@ export function createUiBffApp(opts: CreateUiBffOptions = {}) {
 function openBrowserBestEffort(url: string): void {
   try {
     if (process.platform === "win32") {
-      spawn("cmd.exe", ["/c", "start", "", url], { detached: true, stdio: "ignore", shell: false }).unref();
+      spawn("cmd.exe", ["/c", "start", "", url], { detached: true, stdio: "ignore", shell: false, windowsHide: true }).unref();
     } else if (process.platform === "darwin") {
       spawn("open", [url], { detached: true, stdio: "ignore", shell: false }).unref();
     } else {
@@ -197,6 +197,8 @@ function openBrowserBestEffort(url: string): void {
     // non-fatal
   }
 }
+
+export { callControlApi, probeDaemonStatus, startDaemonProcess } from "./daemon-client.js";
 
 export async function startUiServer(opts: {
   port?: number;
@@ -211,7 +213,7 @@ export async function startUiServer(opts: {
     expectedPort: port === 0 ? undefined : port,
   });
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info: AddressInfo) => {
       const url = `http://127.0.0.1:${info.port}`;
       if (opts.openBrowser !== false) {
@@ -226,5 +228,6 @@ export async function startUiServer(opts: {
           ),
       });
     });
+    server.on("error", (err) => reject(err));
   });
 }

@@ -12,6 +12,7 @@ import {
 } from "./daemon-client.js";
 import { listDirectories, pickFolderNative } from "./folder-picker.js";
 import { mountLaunchRoutes } from "./launch-routes.js";
+import { mountMemoryUiRoutes } from "./memory-routes.js";
 import { mountRunsAndSettingsRoutes } from "./runs-routes.js";
 import { mountWizardRoutes } from "./wizard-routes.js";
 
@@ -358,7 +359,17 @@ export function mountUiRoutes(app: Hono, ctx: UiRouteContext) {
       const combined: Array<Record<string, unknown>> = [];
       for (const w of targetWs) {
         const rows = await db.forWorkspace(w.id).listTasks({ limit: 50 });
-        for (const r of rows) combined.push({ ...r, workspaceSlug: w.slug });
+        for (const r of rows) {
+          const openQ =
+            r.state === "waiting_for_response"
+              ? db.questions.getOpenQuestionForTask(w.id, r.id)
+              : null;
+          combined.push({
+            ...r,
+            workspaceSlug: w.slug,
+            ...(openQ ? { openQuestion: openQ } : {}),
+          });
+        }
       }
       combined.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
       return c.json({ tasks: combined.slice(0, 50) });
@@ -387,4 +398,5 @@ export function mountUiRoutes(app: Hono, ctx: UiRouteContext) {
   mountWizardRoutes(app, ctx.ldcaHome);
   mountLaunchRoutes(app, ctx.ldcaHome, { hooksBaseUrlOverride: ctx.hooksBaseUrlOverride });
   mountRunsAndSettingsRoutes(app, ctx.ldcaHome);
+  mountMemoryUiRoutes(app, ctx.ldcaHome);
 }

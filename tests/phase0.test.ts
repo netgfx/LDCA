@@ -15,6 +15,7 @@ import {
   CriteriaEngine,
   extractEventLabels,
   loadFactoryConfig,
+  matchesCriteria,
   readInboxEvents,
   resolveEventPriority,
 } from "../packages/triggers/src/index.js";
@@ -349,9 +350,32 @@ test("B10, B11, and labelPriorities: guardrails reach all CLIs, bad inbox files 
       extractEventLabels({
         labels: ["Docs", { name: "Bug" }],
         label: { name: "production-bug" },
+        issue: { labels: [{ name: "agent-ready" }, { name: "High" }] },
         object_attributes: { labels: [{ title: "customer-escalation" }] },
       }).sort(),
-      ["bug", "customer-escalation", "docs", "production-bug"]
+      ["agent-ready", "bug", "customer-escalation", "docs", "high", "production-bug"]
+    );
+    // matchesCriteria handles GitHub object label arrays via `has` (exact) and `contains` (substring)
+    assert.equal(
+      matchesCriteria(
+        { action: "edited", issue: { labels: [{ name: "agent-ready" }, { name: "bug" }] } },
+        { action: { in: ["labeled", "opened", "edited"] }, "issue.labels": { has: "agent-ready" } }
+      ).ok,
+      true
+    );
+    assert.equal(
+      matchesCriteria(
+        { action: "edited", issue: { labels: [{ name: "not-agent-ready" }] } },
+        { action: { in: ["labeled", "opened", "edited"] }, "issue.labels": { has: "agent-ready" } }
+      ).ok,
+      false
+    );
+    assert.equal(
+      matchesCriteria(
+        { action: "edited", issue: { labels: [{ name: "agent-ready" }] } },
+        { "issue.labels": { contains: "agent" } }
+      ).ok,
+      true
     );
     assert.equal(resolveEventPriority(5, ["docs", "bug"]), 1);
     assert.equal(resolveEventPriority(5, ["production-bug", "bug"]), 0);

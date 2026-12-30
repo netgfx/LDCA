@@ -1,0 +1,20 @@
+# Debian-slim image for isolated Google Antigravity CLI (`agy`) agent sessions.
+# Build: podman build -t localhost/ldca-antigravity:local -f containers/Containerfile.antigravity containers
+FROM docker.io/library/node:22-bookworm-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends bash curl git ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && curl -fsSL https://antigravity.google/cli/install.sh | bash \
+  && install -m 0755 /root/.local/bin/agy /usr/local/bin/agy \
+  && rm -rf /root/.local/bin/agy \
+  && mkdir -p /bootstrap /workspace /tmp/ldca-session \
+  && chown -R 1000:1000 /workspace /tmp/ldca-session
+
+COPY agent-bootstrap.mjs /bootstrap/agent-bootstrap.mjs
+COPY verify-html.mjs /bootstrap/verify-html.mjs
+RUN chmod 0555 /bootstrap /bootstrap/agent-bootstrap.mjs /bootstrap/verify-html.mjs
+
+USER 1000:1000
+WORKDIR /workspace
+CMD ["node", "/bootstrap/agent-bootstrap.mjs"]

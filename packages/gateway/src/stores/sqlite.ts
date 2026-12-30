@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { SqliteMemoryProvider } from "./sqlite-memory.js";
 import type {
   AcceptEventParams,
   AcceptEventResult,
@@ -432,9 +433,15 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
     const nowIso = new Date().toISOString();
     const placeholders = params.allowedFrom.map(() => "?").join(", ");
     const cancelGuard = params.requireNotCancelled ? "AND cancel_requested_ms IS NULL" : "";
-    const clearLease = ["completed", "awaiting_review", "failed", "cancelled", "dead_letter", "queued"].includes(
-      params.toState
-    );
+    const clearLease = [
+      "completed",
+      "waiting_for_response",
+      "awaiting_review",
+      "failed",
+      "cancelled",
+      "dead_letter",
+      "queued",
+    ].includes(params.toState);
 
     return this.tx.runSync(() => {
       const res = this.db
@@ -501,9 +508,18 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
       }
 
       const nextState: TaskState =
-        existing.state === "queued" || existing.state === "awaiting_review"
+        existing.state === "queued" ||
+        existing.state === "awaiting_review" ||
+        existing.state === "waiting_for_response"
           ? "cancelled"
           : existing.state;
+      this.db
+        .prepare(
+          `UPDATE task_questions
+           SET status = 'cancelled', answered_at = COALESCE(answered_at, ?)
+           WHERE workspace_id = ? AND task_id = ? AND status = 'open'`
+        )
+        .run(nowIso, this.workspaceId, taskId);
       this.db
         .prepare(
           `UPDATE tasks
@@ -836,14 +852,15 @@ export class SqliteWorkspaceRegistryStore implements WorkspaceRegistryStore {
     this.db
       .prepare(
         `INSERT INTO workspaces (
-          id, slug, input_dir, input_key, output_dir, config_path, active_config_hash,
+          id, slug, input_dir, input_key, output_dir, work_output_dir, config_path, active_config_hash,
           approved_caps_json, status, status_detail, max_concurrent, weight, vtime
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           slug = excluded.slug,
           input_dir = excluded.input_dir,
           input_key = excluded.input_key,
           output_dir = excluded.output_dir,
+          work_output_dir = excluded.work_output_dir,
           config_path = excluded.config_path,
           active_config_hash = excluded.active_config_hash,
           approved_caps_json = excluded.approved_caps_json,
@@ -859,6 +876,7 @@ export class SqliteWorkspaceRegistryStore implements WorkspaceRegistryStore {
         ws.inputDir,
         ws.inputKey,
         ws.outputDir,
+        ws.workOutputDir ?? null,
         ws.configPath,
         ws.activeConfigHash,
         ws.approvedCapsJson,
@@ -877,6 +895,7 @@ export class SqliteWorkspaceRegistryStore implements WorkspaceRegistryStore {
       inputDir: String(row.input_dir),
       inputKey: String(row.input_key),
       outputDir: String(row.output_dir),
+      workOutputDir: row.work_output_dir ? String(row.work_output_dir) : null,
       configPath: String(row.config_path),
       activeConfigHash: row.active_config_hash ? String(row.active_config_hash) : null,
       approvedCapsJson: String(row.approved_caps_json),
@@ -910,6 +929,7 @@ export class SqliteWorkspaceRegistryStore implements WorkspaceRegistryStore {
   }
 
   async deleteWorkspace(id: string): Promise<boolean> {
+    this.db.prepare("DELETE FROM memories WHERE scope = ?").run(id);
     const res = this.db.prepare("DELETE FROM workspaces WHERE id = ?").run(id);
     return Number(res.changes) > 0;
   }
@@ -1034,6 +1054,7 @@ export function createSqliteStores(db: DatabaseSync) {
     forWorkspace: (workspaceId: string) => new SqliteWorkspaceStore(db, tx, workspaceId),
     registry: new SqliteWorkspaceRegistryStore(db),
     authVault: new SqliteAuthVaultStore(db),
+    memoryProvider: new SqliteMemoryProvider(db, tx),
     tx,
   };
 }

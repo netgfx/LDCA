@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Check, Copy, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { ALL_HARNESS_AUTH_ADAPTERS, getAgentAuthSpec } from "../agent-auth";
 import { api, type DaemonSettingsResponse } from "../api";
+import { copyToClipboard } from "../issue-templates";
 
 export function SettingsView() {
   const [meta, setMeta] = useState<DaemonSettingsResponse | null>(null);
@@ -12,9 +14,18 @@ export function SettingsView() {
   const [newImageRef, setNewImageRef] = useState("");
   const [newLabelKey, setNewLabelKey] = useState("");
   const [newLabelVal, setNewLabelVal] = useState(2);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  const handleCopy = async (key: string, text: string) => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1600);
+    }
+  };
 
   const load = useCallback(async () => {
     setErrorMsg(null);
@@ -303,7 +314,54 @@ export function SettingsView() {
 
           {/* Runtime & Image Aliases */}
           <section className="sheet p-4 space-y-3">
-            <h3 className="m-0 text-sm font-semibold text-[#17212b]">Container Runtime &amp; Image Aliases</h3>
+            <h3 className="m-0 text-sm font-semibold text-[#17212b]">Container Runtime, Git Mode &amp; Image Aliases</h3>
+            <div className="space-y-1.5 border border-[#d0d9e2] bg-[#f6f8fa] p-2.5">
+              <div className="font-medium text-[#17212b]">Git Output Mode (Default)</div>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="radio"
+                  name="gitMode"
+                  checked={(config.runtime.gitMode ?? "worktree") === "worktree"}
+                  onChange={() =>
+                    setConfig({ ...config, runtime: { ...config.runtime, gitMode: "worktree" } })
+                  }
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong className="text-[#17212b]">Normal Git Worktree</strong>{" "}
+                  <span className="pill pill-ok ml-1">default</span>
+                  <span className="block text-[11px] text-[#4e5e70]">
+                    Creates a real branch (<code className="font-mono-tech">ldca/&lt;taskId&gt;</code> or the container branch) and a native{" "}
+                    <code className="font-mono-tech">git worktree</code> under <code className="font-mono-tech">&lt;workOutputDir or Logs &amp; Artifacts&gt;/&lt;workspace&gt;/worktrees/</code>{" "}
+                    so changes (including unstaged patches) show up directly in VS Code, GitHub Desktop, and{" "}
+                    <code className="font-mono-tech">git branch</code>. Your checked-out branch stays untouched.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 cursor-pointer pt-1">
+                <input
+                  type="radio"
+                  name="gitMode"
+                  checked={config.runtime.gitMode === "isolated-ref"}
+                  onChange={() =>
+                    setConfig({ ...config, runtime: { ...config.runtime, gitMode: "isolated-ref" } })
+                  }
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong className="text-[#17212b]">Isolated Review Ref</strong>{" "}
+                  <span className="pill pill-muted ml-1">extra isolation</span>
+                  <span className="block text-[11px] text-[#4e5e70]">
+                    Imports committed <code className="font-mono-tech">HEAD</code> strictly into hidden{" "}
+                    <code className="font-mono-tech">refs/ldca/&lt;taskId&gt;</code> (no branch or worktree created). Hidden from git GUIs until you run{" "}
+                    <code className="font-mono-tech">git checkout -b</code>.
+                  </span>
+                </span>
+              </label>
+              <div className="text-[10px] text-[#4e5e70] pt-1">
+                This is the default path for all workspaces. Individual issue templates can override workflow expectations via their guidelines/guardrails or acceptance criteria.
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <label className="block space-y-1">
                 <span className="text-[#4e5e70]">preferred</span>
@@ -438,6 +496,136 @@ export function SettingsView() {
           </section>
         </div>
       )}
+
+      {/* Harness Auth & CLI Setup Reference */}
+      <section className="sheet p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="m-0 text-sm font-semibold text-[#17212b]">
+              Agent &amp; Harness Auth Setup Reference
+            </h3>
+            <p className="m-0 text-[11px] text-[#4e5e70]">
+              Replace <code className="font-mono-tech">&lt;ws&gt;</code> with your workspace slug.
+              Check status with <code className="font-mono-tech">pnpm ldca auth status --workspace &lt;ws&gt;</code>, or add <code className="font-mono-tech">--expires-in &lt;sec&gt;</code> to track expiry.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <code className="font-mono-tech bg-[#17212b] px-2 py-1 text-[10px] text-[#e6edf3]">
+              pnpm build-images -- --agents
+            </code>
+            <button
+              type="button"
+              className="btn px-2 py-1 text-[10px]"
+              onClick={() => void handleCopy("build-agents", "pnpm build-images -- --agents")}
+            >
+              {copiedKey === "build-agents" ? <Check size={10} /> : <Copy size={10} />}
+              {copiedKey === "build-agents" ? "Copied" : "Copy"}
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto border border-[#d0d9e2]">
+          <table className="w-full border-collapse text-left text-[11px]">
+            <thead className="bg-[#f6f8fa] text-[#4e5e70]">
+              <tr>
+                <th className="border-b border-[#d0d9e2] px-2.5 py-2 font-semibold">Adapter</th>
+                <th className="border-b border-[#d0d9e2] px-2.5 py-2 font-semibold">Own Plan (subscription)</th>
+                <th className="border-b border-[#d0d9e2] px-2.5 py-2 font-semibold">API Key / Proxy (gateway-proxy)</th>
+                <th className="border-b border-[#d0d9e2] px-2.5 py-2 font-semibold">Revoke / Notes</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#e4eaf0] bg-white">
+              {ALL_HARNESS_AUTH_ADAPTERS.map((adapterId) => {
+                const subSpec = getAgentAuthSpec(adapterId, adapterId, "subscription", "<ws>");
+                const proxySpec = getAgentAuthSpec(adapterId, adapterId, "gateway-proxy", "<ws>");
+                const hasPlan =
+                  adapterId !== "antigravity-cli" && adapterId !== "openai-compatible";
+                const hasProxy = adapterId !== "copilot-cli";
+                const logoutCmd =
+                  hasPlan && subSpec
+                    ? subSpec.logoutCommand
+                    : proxySpec?.logoutCommand ?? "";
+                const noteText =
+                  (hasPlan ? subSpec?.note : proxySpec?.note) ?? "";
+                return (
+                  <tr key={adapterId} className="align-top">
+                    <td className="px-2.5 py-2 font-mono-tech font-semibold text-[#17212b] whitespace-nowrap">
+                      {adapterId}
+                    </td>
+                    <td className="px-2.5 py-2 space-y-1">
+                      {hasPlan && subSpec ? (
+                        <>
+                          {subSpec.setupCommand && (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-[#4e5e70]">1.</span>
+                              <code className="font-mono-tech bg-[#f6f8fa] px-1 py-0.5 text-[10px]">
+                                {subSpec.setupCommand}
+                              </code>
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1">
+                            <code className="font-mono-tech bg-[#17212b] px-1.5 py-0.5 text-[10px] text-[#e6edf3]">
+                              {subSpec.loginCommand}
+                            </code>
+                            <button
+                              type="button"
+                              className="btn px-1.5 py-0.5 text-[10px] shrink-0"
+                              onClick={() => void handleCopy(`${adapterId}-sub`, subSpec.loginCommand)}
+                            >
+                              {copiedKey === `${adapterId}-sub` ? <Check size={10} /> : <Copy size={10} />}
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-[#4e5e70]">
+                          {adapterId === "antigravity-cli"
+                            ? "Unavailable in containers (OS keyring)"
+                            : "—"}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-2.5 py-2 space-y-1">
+                      {hasProxy && proxySpec ? (
+                        <div className="flex items-center gap-1">
+                          <code className="font-mono-tech bg-[#17212b] px-1.5 py-0.5 text-[10px] text-[#e6edf3]">
+                            {proxySpec.loginCommand}
+                          </code>
+                          <button
+                            type="button"
+                            className="btn px-1.5 py-0.5 text-[10px] shrink-0"
+                            onClick={() => void handleCopy(`${adapterId}-proxy`, proxySpec.loginCommand)}
+                          >
+                            {copiedKey === `${adapterId}-proxy` ? <Check size={10} /> : <Copy size={10} />}
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-[#4e5e70]">—</span>
+                      )}
+                    </td>
+                    <td className="px-2.5 py-2 space-y-1 text-[#4e5e70]">
+                      {logoutCmd && (
+                        <div className="flex items-center gap-1">
+                          <code className="font-mono-tech bg-[#f6f8fa] border border-[#e4eaf0] px-1 py-0.5 text-[10px] text-[#17212b]">
+                            {logoutCmd}
+                          </code>
+                          <button
+                            type="button"
+                            className="btn px-1.5 py-0.5 text-[10px] shrink-0"
+                            onClick={() => void handleCopy(`${adapterId}-logout`, logoutCmd)}
+                          >
+                            {copiedKey === `${adapterId}-logout` ? <Check size={10} /> : <Copy size={10} />}
+                          </button>
+                        </div>
+                      )}
+                      <div>{noteText}</div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 }

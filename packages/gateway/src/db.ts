@@ -6,6 +6,7 @@ import {
   SHARED_AUTH_SCOPE,
   type AgentEvent,
   type AuthVaultStore,
+  type MemoryProvider,
   type StoredArtifactRecord,
   type StoredAuthSessionRecord,
   type StoredTaskRecord,
@@ -33,6 +34,7 @@ import {
   SqliteAuthVaultStore,
   SqliteWorkspaceStore,
 } from "./stores/sqlite.js";
+import { SqliteTaskQuestionStore } from "./stores/sqlite-questions.js";
 
 export type StoredTask = StoredTaskRecord;
 export type StoredAuthSession = StoredAuthSessionRecord;
@@ -56,6 +58,8 @@ export class FactoryDatabase implements DedupeStore {
   readonly raw: DatabaseSync;
   readonly registry: WorkspaceRegistryStore;
   readonly authVault: AuthVaultStore;
+  readonly memory: MemoryProvider;
+  readonly questions: SqliteTaskQuestionStore;
 
   constructor(dbPath: string, opts: MigrationOptions = {}) {
     mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -66,6 +70,8 @@ export class FactoryDatabase implements DedupeStore {
     const defaultStore = storeFactory.forWorkspace(DEFAULT_WORKSPACE_ID);
     this.registry = storeFactory.registry;
     this.authVault = storeFactory.authVault;
+    this.memory = storeFactory.memoryProvider;
+    this.questions = new SqliteTaskQuestionStore(this.raw, storeFactory.tx);
     DB_INTERNALS.set(this, { storeFactory, defaultStore, authVault: storeFactory.authVault });
   }
 

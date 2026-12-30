@@ -16,6 +16,11 @@ test("daemon control API enforces Origin and Bearer token on extended routes", a
       status: 202,
       body: { accepted: true, wsId, title: body.title },
     }),
+    restartTask: async (wsId, taskId, body) => ({
+      ok: true,
+      status: 202,
+      body: { accepted: true, wsId, restartedFromTaskId: taskId, agent: body.agent ?? null },
+    }),
     reloadAll: async () => {},
     requestShutdown: () => {},
   });
@@ -61,6 +66,43 @@ test("daemon control API enforces Origin and Bearer token on extended routes", a
   assert.equal(okJson.accepted, true);
   assert.equal(okJson.wsId, "ws_1");
   assert.equal(okJson.title, "Fix login");
+
+  // /tasks/:id/restart enforces Origin + Bearer token and forwards overrides
+  const restartUnauth = await app.request("http://127.0.0.1:4310/tasks/task_1/restart", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ agent: "codex-cli" }),
+  });
+  assert.equal(restartUnauth.status, 401);
+
+  const restartOrigin = await app.request("http://127.0.0.1:4310/tasks/task_1/restart", {
+    method: "POST",
+    headers: {
+      origin: "http://127.0.0.1:4320",
+      authorization: "Bearer secret-control-token-xyz",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ agent: "codex-cli" }),
+  });
+  assert.equal(restartOrigin.status, 403);
+
+  const restartOk = await app.request("http://127.0.0.1:4310/tasks/task_1/restart?workspaceId=ws_1", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer secret-control-token-xyz",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ agent: "codex-cli" }),
+  });
+  assert.equal(restartOk.status, 202);
+  const restartJson = (await restartOk.json()) as {
+    accepted: boolean;
+    restartedFromTaskId: string;
+    agent: string;
+  };
+  assert.equal(restartJson.accepted, true);
+  assert.equal(restartJson.restartedFromTaskId, "task_1");
+  assert.equal(restartJson.agent, "codex-cli");
 });
 
 test("UI BFF enforces loopback Host, Origin, HttpOnly session cookie, CSRF, and never leaks control.token", async () => {

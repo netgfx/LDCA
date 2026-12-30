@@ -6,6 +6,7 @@ import {
   DEFAULT_WORKSPACE_ID,
   RawTriggerEventSchema,
   sanitizeArtifactFilename,
+  sanitizeArtifactRelPath,
   type BlobStore,
   type McpAuthStatus,
   type McpServerConfig,
@@ -20,6 +21,13 @@ import {
   redactFactoryConfig,
   resolveAgentProfile,
 } from "@ldca/triggers/core";
+import { mountMemoryBrokerRoutes } from "./memory/routes.js";
+import type { MemoryService } from "./memory/service.js";
+import { createAnthropicLlmProxyApp, createOpenAiLlmProxyApp } from "./llm-proxy.js";
+import {
+  mountQuestionBrokerRoutes,
+  type BrokerQuestionStorePort,
+} from "./questions/routes.js";
 
 /**
  * Pure, runtime-agnostic Hono routers (Control, Hooks, Broker).
@@ -82,6 +90,17 @@ export interface CoreGatewayOptions {
     mcps: McpServerConfig[]
   ) => unknown;
   getRepoBundleBase64?: (task: TaskEnvelope) => Promise<string | null> | string | null;
+  memoryService?: MemoryService;
+  readSharedMemory?: boolean;
+  questionStore?: BrokerQuestionStorePort;
+  onQuestionCreated?: Parameters<typeof mountQuestionBrokerRoutes>[0]["onQuestionCreated"];
+  llmProxy?: {
+    anthropicSecrets?: { get(key: string): Promise<string | undefined> };
+    openaiSecrets?: { get(key: string): Promise<string | undefined> };
+    openaiBaseUrl?: string;
+    openaiApiKeyName?: string;
+    allowNoOpenAiKey?: boolean;
+  };
   controlToken?: string;
 }
 
@@ -442,7 +461,14 @@ function mountBrokerRoutes(app: Hono, store: WorkspaceStore, options: CoreGatewa
       return c.json({ error: "BlobStore not configured on broker" }, 500);
     }
     const upload = ArtifactUploadSchema.parse(await c.req.json());
-    const safeName = sanitizeArtifactFilename(upload.filename);
+    let safeName: string;
+    try {
+      safeName = upload.preservePath
+        ? sanitizeArtifactRelPath(upload.filename)
+        : sanitizeArtifactFilename(upload.filename);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Invalid artifact path" }, 400);
+    }
     const bytes = decodeBase64(upload.contentBase64);
     const putRes = await blobStore.put(auth.workspaceId || DEFAULT_WORKSPACE_ID, bytes);
     const record = await store.upsertArtifact({
@@ -502,6 +528,58 @@ function mountBrokerRoutes(app: Hono, store: WorkspaceStore, options: CoreGatewa
     );
     return c.json({ allowed, hostname }, allowed ? 200 : 403);
   });
+
+  if (options.memoryService) {
+    mountMemoryBrokerRoutes({
+      app,
+      memoryService: options.memoryService,
+      readSharedAllowed: Boolean(options.readSharedMemory),
+      resolveTask: async (authHeader) => {
+        if (!authHeader?.startsWith("Bearer ")) return null;
+        const rawToken = authHeader.slice("Bearer ".length).trim();
+        const auth = await store.verifyToken(rawToken);
+        if (!auth) return null;
+        const task = await store.getTask(auth.taskId);
+        if (!task) return null;
+        return { auth: { ...auth, rawToken }, task };
+      },
+    });
+  }
+
+  if (options.questionStore) {
+    mountQuestionBrokerRoutes({
+      app,
+      questionStore: options.questionStore,
+      onQuestionCreated: options.onQuestionCreated,
+      resolveTask: async (authHeader) => {
+        if (!authHeader?.startsWith("Bearer ")) return null;
+        const rawToken = authHeader.slice("Bearer ".length).trim();
+        const auth = await store.verifyToken(rawToken);
+        if (!auth) return null;
+        const task = await store.getTask(auth.taskId);
+        if (!task) return null;
+        return { auth, task };
+      },
+    });
+  }
+
+  if (options.llmProxy?.anthropicSecrets) {
+    const proxy = createAnthropicLlmProxyApp({
+      store,
+      secrets: options.llmProxy.anthropicSecrets,
+    });
+    app.route("/", proxy);
+  }
+  if (options.llmProxy?.openaiSecrets) {
+    const proxy = createOpenAiLlmProxyApp({
+      store,
+      secrets: options.llmProxy.openaiSecrets,
+      upstreamBaseUrl: options.llmProxy.openaiBaseUrl,
+      apiKeyName: options.llmProxy.openaiApiKeyName,
+      allowNoKey: options.llmProxy.allowNoOpenAiKey,
+    });
+    app.route("/", proxy);
+  }
 }
 
 export function createCoreControlApp(

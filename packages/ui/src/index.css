@@ -152,3 +152,95 @@ body {
   border-color: var(--rule);
   color: var(--muted);
 }
+
+.pill-think {
+  background: #efeafd;
+  border-color: #cab9f4;
+  color: #4c2889;
+}
+
+@keyframes ldca-dash-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes ldca-pulse-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.dag-edge-active {
+  stroke-dasharray: 6 6;
+  animation: ldca-dash-flow 0.85s linear infinite;
+}
+
+.dag-pulse-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ldca-pulse-ring 1.6s ease-out infinite;
+}
+
+.dag-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(208, 217, 226, 0.42) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(208, 217, 226, 0.42) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+@keyframes kanban-card-arrive {
+  0% {
+    transform: translateY(-4px);
+    background-color: var(--signal-soft);
+    box-shadow: 0 0 0 1px var(--signal);
+  }
+  100% {
+    transform: translateY(0);
+    background-color: var(--sheet);
+    box-shadow: none;
+  }
+}
+
+@keyframes kanban-live-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.kanban-card-moved {
+  animation: kanban-card-arrive 1.5s ease-out;
+}
+
+.kanban-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  animation: kanban-live-blink 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dag-edge-active,
+  .dag-pulse-ring,
+  .kanban-card-moved,
+  .kanban-live-dot {
+    animation: none;
+  }
+}

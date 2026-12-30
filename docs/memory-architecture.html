@@ -1,0 +1,772 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LDCA — Persistent Memory Architecture &amp; Contract</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --paper: #f6f8fa;
+      --sheet: #ffffff;
+      --ink: #17212b;
+      --muted: #4e5e70;
+      --rule: #d0d9e2;
+      --rule-strong: #9fb0c2;
+      --signal: #0f5c99;
+      --signal-soft: #e9f2f9;
+      --edge: #c45112;
+      --edge-soft: #fdf0e8;
+      --ok: #166b4f;
+      --ok-soft: #e8f5ef;
+      --warn: #8f5300;
+      --warn-soft: #fdf5e4;
+      --err: #a4262c;
+      --err-soft: #fdeeee;
+      --think: #4c2889;
+      --think-soft: #efeafd;
+      --font-sans: "IBM Plex Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "IBM Plex Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 20px 64px;
+      background:
+        linear-gradient(to right, rgba(208, 217, 226, 0.30) 1px, transparent 1px) 0 0 / 32px 32px,
+        linear-gradient(to bottom, rgba(208, 217, 226, 0.30) 1px, transparent 1px) 0 0 / 32px 32px,
+        var(--paper);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1280px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--rule-strong);
+      margin-bottom: 22px;
+    }
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--signal);
+      margin-bottom: 4px;
+      font-weight: 600;
+    }
+    h1 { margin: 0; font-size: 25px; font-weight: 700; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+    h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-family: var(--font-mono); }
+    .sub { margin: 4px 0 0; color: var(--muted); font-size: 13px; max-width: 74ch; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .nav-link {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+      background: var(--sheet);
+      border: 1px solid var(--rule-strong);
+      padding: 6px 12px;
+      text-decoration: none;
+    }
+    .nav-link:hover { border-color: var(--signal); color: var(--signal); }
+    .sheet {
+      background: var(--sheet);
+      border: 1px solid var(--rule);
+      box-shadow: 0 1px 0 rgba(23, 33, 43, 0.04);
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-ok { background: var(--ok-soft); border-color: #9ad1b9; color: var(--ok); }
+    .pill-signal { background: var(--signal-soft); border-color: #9ec5e5; color: var(--signal); }
+    .pill-edge { background: var(--edge-soft); border-color: #e8b89a; color: var(--edge); }
+    .pill-warn { background: var(--warn-soft); border-color: #e7c98f; color: var(--warn); }
+    .pill-err { background: var(--err-soft); border-color: #e2a2a6; color: var(--err); }
+    .pill-think { background: var(--think-soft); border-color: #c8b6f2; color: var(--think); }
+    .pill-muted { background: var(--paper); border-color: var(--rule-strong); color: var(--muted); }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: #eef2f6;
+      padding: 1px 5px;
+      color: var(--ink);
+    }
+    .mode-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .mode-switch {
+      display: inline-flex;
+      flex-wrap: wrap;
+      border: 1px solid var(--rule-strong);
+      background: var(--paper);
+      padding: 2px;
+      gap: 2px;
+    }
+    .mode-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      border: 0;
+      padding: 6px 12px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .mode-btn.active { background: var(--sheet); color: var(--signal); box-shadow: 0 0 0 1px var(--signal) inset; }
+    .mode-btn[data-flow="write-untrusted"].active { color: var(--warn); box-shadow: 0 0 0 1px var(--warn) inset; }
+    .mode-btn[data-flow="write-trusted"].active { color: var(--ok); box-shadow: 0 0 0 1px var(--ok) inset; }
+    .mode-btn[data-flow="supersede"].active { color: var(--think); box-shadow: 0 0 0 1px var(--think) inset; }
+    .flow-note {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 10px 14px;
+      border-left: 3px solid var(--signal);
+      background: var(--signal-soft);
+      color: var(--ink);
+      margin-top: 12px;
+    }
+    .diagram-box {
+      overflow-x: auto;
+      border: 1px solid var(--rule);
+      background:
+        linear-gradient(to right, rgba(208, 217, 226, 0.28) 1px, transparent 1px) 0 0 / 24px 24px,
+        linear-gradient(to bottom, rgba(208, 217, 226, 0.28) 1px, transparent 1px) 0 0 / 24px 24px,
+        #fff;
+      padding: 8px;
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 18px; margin-bottom: 18px; }
+    .grid-2 > .sheet { margin-bottom: 0; min-width: 0; }
+    .table-wrap { width: 100%; overflow-x: auto; }
+    .step-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
+    .step-list li {
+      border: 1px solid var(--rule);
+      background: var(--paper);
+      padding: 10px 12px;
+      font-size: 13px;
+    }
+    .step-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; font-weight: 600; }
+    .step-meta { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+    td code { overflow-wrap: anywhere; word-break: break-word; }
+    .flag-list { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+    th {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: var(--paper);
+    }
+    .sim-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .sim-field label {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    .sim-field select {
+      width: 100%;
+      padding: 7px 8px;
+      border: 1px solid var(--rule-strong);
+      background: var(--sheet);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .sim-out {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 10px;
+    }
+    .sim-card {
+      border: 1px solid var(--rule);
+      background: var(--paper);
+      padding: 12px 14px;
+    }
+    .sim-card .k { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    .sim-card .v { font-family: var(--font-mono); font-size: 13px; font-weight: 600; margin-top: 4px; color: var(--ink); }
+    .sim-card .d { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .formula-box {
+      margin-top: 12px;
+      padding: 12px 14px;
+      background: var(--ink);
+      color: #e6edf3;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      overflow-x: auto;
+    }
+    @keyframes dashMove { to { stroke-dashoffset: -34; } }
+    .wire-anim { stroke-dasharray: 8 9; animation: dashMove 1.1s linear infinite; }
+    footer {
+      margin-top: 16px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="eyebrow">LDCA · Persistent Memory Architecture &amp; Contract</div>
+      <h1>One Memory Contract Across Every Agent Harness</h1>
+      <p class="sub">
+        How <code>claude-code</code>, <code>codex-cli</code>, <code>gemini-cli</code>, and <code>antigravity-cli</code>
+        share a single zero-trust memory boundary via <code>ldca-memory.mjs</code>, <code>ldca-relay</code>,
+        <code>/broker/memory/*</code>, and the swappable <code>MemoryProvider</code> contract — with zero container image rebuilds.
+      </p>
+    </div>
+    <div class="toolbar">
+      <a class="nav-link" href="flow-diagram.html">Process Flow</a>
+      <a class="nav-link" href="ldca-architecture.html">Architecture Map</a>
+    </div>
+  </header>
+
+  <!-- INTERACTIVE ARCHITECTURE DIAGRAM -->
+  <section class="sheet">
+    <div class="mode-bar">
+      <div>
+        <h2>End-to-End Request &amp; Policy Flow</h2>
+        <p class="sub" style="margin:0;">Switch flows to inspect which path executes and which policy gates fire.</p>
+      </div>
+      <div class="mode-switch" role="tablist" aria-label="Memory flow selector">
+        <button class="mode-btn active" data-flow="read" type="button">Read (index → search → get)</button>
+        <button class="mode-btn" data-flow="write-trusted" type="button">Write (Trusted Trigger)</button>
+        <button class="mode-btn" data-flow="write-untrusted" type="button">Write (Webhook Quarantine)</button>
+        <button class="mode-btn" data-flow="supersede" type="button">Supersede / Forget</button>
+      </div>
+    </div>
+
+    <div class="diagram-box">
+      <svg id="arch-svg" viewBox="0 0 1220 440" width="100%" style="min-width:960px; display:block;">
+        <defs>
+          <marker id="arr-sig" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f5c99" />
+          </marker>
+          <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#166b4f" />
+          </marker>
+          <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#8f5300" />
+          </marker>
+          <marker id="arr-think" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#4c2889" />
+          </marker>
+          <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#9fb0c2" />
+          </marker>
+        </defs>
+
+        <!-- ZONE 1: Harnesses inside container -->
+        <rect x="12" y="16" width="248" height="408" rx="6" fill="#f2f8f5" stroke="#166b4f" stroke-width="1.6" />
+        <text x="26" y="38" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" font-weight="600" fill="#166b4f">CONTAINER (--internal, DNS off)</text>
+
+        <g transform="translate(26,52)">
+          <rect width="220" height="58" rx="4" fill="#fff" stroke="#4c2889" stroke-width="1.6" />
+          <text x="12" y="23" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" font-weight="600" fill="#17212b">claude-code</text>
+          <text x="12" y="42" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">system-prompt.md · bypass</text>
+        </g>
+        <g transform="translate(26,120)">
+          <rect width="220" height="58" rx="4" fill="#fff" stroke="#0f5c99" stroke-width="1.6" />
+          <text x="12" y="23" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" font-weight="600" fill="#17212b">codex-cli</text>
+          <text x="12" y="42" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">AGENTS.md · danger-full-access</text>
+        </g>
+        <g transform="translate(26,188)">
+          <rect width="220" height="58" rx="4" fill="#fff" stroke="#0f5c99" stroke-width="1.6" />
+          <text x="12" y="23" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" font-weight="600" fill="#17212b">gemini-cli</text>
+          <text x="12" y="42" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">GEMINI.md · --approval-mode yolo</text>
+        </g>
+        <g transform="translate(26,256)">
+          <rect width="220" height="58" rx="4" fill="#fff" stroke="#0f5c99" stroke-width="1.6" />
+          <text x="12" y="23" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" font-weight="600" fill="#17212b">antigravity-cli</text>
+          <text x="12" y="42" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">GEMINI.md · skip-permissions</text>
+        </g>
+        <g transform="translate(26,328)">
+          <rect width="220" height="48" rx="4" fill="#f6f8fa" stroke="#9fb0c2" stroke-width="1.2" stroke-dasharray="5 4" />
+          <text x="12" y="22" font-family="IBM Plex Mono, Consolas, monospace" font-size="12" fill="#4e5e70">demo-builder</text>
+          <text x="12" y="38" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">no memory instruction / helper</text>
+        </g>
+        <text x="26" y="405" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#166b4f">Instruction placed BEFORE ## Skills</text>
+
+        <!-- Common Helper + Relay -->
+        <rect x="304" y="64" width="194" height="148" rx="6" fill="#fff" stroke="#0f5c99" stroke-width="1.8" />
+        <text x="318" y="88" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" font-weight="600" fill="#0f5c99">COMMON HELPER (NO REBUILD)</text>
+        <text x="318" y="110" font-family="IBM Plex Mono, Consolas, monospace" font-size="12.5" font-weight="600" fill="#17212b">ldca-memory.mjs</text>
+        <text x="318" y="132" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">delivered via filesToWrite</text>
+        <text x="318" y="150" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">zero deps · 10s timeout</text>
+        <text x="318" y="168" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">body via stdin (save)</text>
+        <text x="318" y="190" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#0f5c99">index · search · get · save · forget</text>
+
+        <rect x="304" y="248" width="194" height="114" rx="6" fill="#fffaf6" stroke="#c45112" stroke-width="1.8" stroke-dasharray="6 4" />
+        <text x="318" y="272" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" font-weight="600" fill="#c45112">SIDECAR · ldca-relay</text>
+        <text x="318" y="294" font-family="IBM Plex Mono, Consolas, monospace" font-size="12.5" font-weight="600" fill="#17212b">Broker Forwarder :4312</text>
+        <text x="318" y="316" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#166b4f">ONLY /broker/* allowed</text>
+        <text x="318" y="336" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">Bearer LDCA_TASK_TOKEN</text>
+
+        <!-- ZONE 2: Host Broker + MemoryService -->
+        <rect x="546" y="16" width="320" height="408" rx="6" fill="#f6f8fa" stroke="#9fb0c2" stroke-width="1.6" />
+        <text x="562" y="38" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" font-weight="600" fill="#4e5e70">HOST · PURE WEB-STANDARD CORE</text>
+
+        <rect x="564" y="54" width="284" height="106" rx="4" fill="#fff" stroke="#0f5c99" stroke-width="1.6" />
+        <text x="578" y="76" font-family="IBM Plex Mono, Consolas, monospace" font-size="12" font-weight="600" fill="#17212b">/broker/memory/* (routes.ts)</text>
+        <text x="578" y="96" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">GET  /index   · /search?q=</text>
+        <text x="578" y="114" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">GET  /entries/:id (useCount++)</text>
+        <text x="578" y="132" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">POST /entries · DELETE /entries/:id</text>
+        <text x="578" y="149" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#0f5c99">resolves scope &amp; trigger from DB</text>
+
+        <rect id="svc-box" x="564" y="180" width="284" height="162" rx="4" fill="#fff" stroke="#166b4f" stroke-width="2" />
+        <text x="578" y="203" font-family="IBM Plex Mono, Consolas, monospace" font-size="12.5" font-weight="600" fill="#17212b">MemoryService (service.ts)</text>
+        <text x="578" y="225" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">1. Trust allowlist (+ originalTrigger)</text>
+        <text x="578" y="244" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">2. beforeWrite hook (optional)</text>
+        <text x="578" y="263" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#a4262c" font-weight="600">3. Secret gate (422, unremovable!)</text>
+        <text x="578" y="282" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">4. Email redaction · 4 KiB · 20/task cap</text>
+        <text x="578" y="301" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">5. Dedupe / 409 title / supersede</text>
+        <text x="578" y="320" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#4e5e70">6. Audit log (IDs only) · afterWrite hook</text>
+
+        <rect x="564" y="358" width="284" height="50" rx="4" fill="#e9f2f9" stroke="#9ec5e5" stroke-width="1.4" />
+        <text x="578" y="380" font-family="IBM Plex Mono, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f5c99">Operator Control API (:4310) &amp; UI</text>
+        <text x="578" y="397" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">promote · share · archive · hard delete</text>
+
+        <!-- ZONE 3: Common Contract + Pluggable Backends -->
+        <rect x="912" y="16" width="296" height="408" rx="6" fill="#fff" stroke="#4c2889" stroke-width="1.8" />
+        <text x="928" y="38" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" font-weight="600" fill="#4c2889">COMMON CONTRACT (SWAPPABLE)</text>
+
+        <rect x="930" y="54" width="260" height="86" rx="4" fill="#efeafd" stroke="#4c2889" stroke-width="1.6" />
+        <text x="944" y="76" font-family="IBM Plex Mono, Consolas, monospace" font-size="12" font-weight="600" fill="#4c2889">MemoryProvider → MemoryStore</text>
+        <text x="944" y="96" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#17212b">forScope(wsId | "shared")</text>
+        <text x="944" y="114" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">put · get · list · count · setStatus</text>
+        <text x="944" y="129" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">evictLeastUseful · delete · purge</text>
+
+        <rect x="930" y="160" width="260" height="84" rx="4" fill="#e8f5ef" stroke="#166b4f" stroke-width="1.8" />
+        <text x="944" y="183" font-family="IBM Plex Mono, Consolas, monospace" font-size="12" font-weight="600" fill="#166b4f">provider: "sqlite" (built-in)</text>
+        <text x="944" y="203" font-family="IBM Plex Mono, Consolas, monospace" font-size="10.5" fill="#17212b">Migration 002: memories table</text>
+        <text x="944" y="220" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">shared SqliteTxRunner · portable SQL</text>
+        <text x="944" y="235" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">no FTS5 drift across Node 22.5+</text>
+
+        <rect x="930" y="262" width="260" height="66" rx="4" fill="#fdf5e4" stroke="#e7c98f" stroke-width="1.4" stroke-dasharray="5 3" />
+        <text x="944" y="284" font-family="IBM Plex Mono, Consolas, monospace" font-size="11.5" font-weight="600" fill="#8f5300">registerMemoryProvider(id, fn)</text>
+        <text x="944" y="302" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">file · HTTP · Cloudflare D1 / DO SQLite</text>
+        <text x="944" y="317" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">swap via daemon.yaml memory.provider</text>
+
+        <rect x="930" y="344" width="260" height="64" rx="4" fill="#f6f8fa" stroke="#9fb0c2" stroke-width="1.4" />
+        <text x="944" y="366" font-family="IBM Plex Mono, Consolas, monospace" font-size="11.5" font-weight="600" fill="#17212b">MemoryHooks (optional)</text>
+        <text x="944" y="384" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">beforeWrite · afterWrite (Cognee)</text>
+        <text x="944" y="399" font-family="IBM Plex Mono, Consolas, monospace" font-size="10" fill="#4e5e70">filterResults (errors never fail saves)</text>
+
+        <!-- Wires -->
+        <path id="w-h1" d="M 246 81 L 304 120" fill="none" stroke="#0f5c99" stroke-width="2" />
+        <path id="w-h2" d="M 246 149 L 304 138" fill="none" stroke="#0f5c99" stroke-width="2" />
+        <path id="w-h3" d="M 246 217 L 304 156" fill="none" stroke="#0f5c99" stroke-width="2" />
+        <path id="w-h4" d="M 246 285 L 304 176" fill="none" stroke="#0f5c99" stroke-width="2" />
+        <path id="w-rel" d="M 401 212 L 401 248" fill="none" stroke="#0f5c99" stroke-width="2.5" marker-end="url(#arr-sig)" />
+        <path id="w-brk" d="M 498 304 C 522 304, 526 108, 564 108" fill="none" stroke="#0f5c99" stroke-width="2.5" marker-end="url(#arr-sig)" />
+        <path id="w-svc" d="M 706 160 L 706 180" fill="none" stroke="#0f5c99" stroke-width="2.5" marker-end="url(#arr-sig)" />
+        <path id="w-ctr" d="M 848 258 L 930 100" fill="none" stroke="#4c2889" stroke-width="2.5" marker-end="url(#arr-think)" />
+        <path id="w-db"  d="M 1060 140 L 1060 160" fill="none" stroke="#166b4f" stroke-width="2.5" marker-end="url(#arr-ok)" />
+        <path id="w-op"  d="M 706 358 L 706 342" fill="none" stroke="#0f5c99" stroke-width="2" marker-end="url(#arr-sig)" />
+
+        <!-- Animated active overlay wires -->
+        <path id="anim-1" d="M 401 212 L 401 248" fill="none" stroke="#0f5c99" stroke-width="3.5" class="wire-anim" />
+        <path id="anim-2" d="M 498 304 C 522 304, 526 108, 564 108" fill="none" stroke="#0f5c99" stroke-width="3.5" class="wire-anim" />
+        <path id="anim-3" d="M 848 258 L 930 100" fill="none" stroke="#0f5c99" stroke-width="3.5" class="wire-anim" />
+      </svg>
+    </div>
+
+    <div id="flow-note" class="flow-note">
+      <strong>Read Flow:</strong> Any enabled harness runs <code>node /tmp/ldca-session/ldca-memory.mjs index</code> or <code>search</code> (titles only — progressive disclosure). Calling <code>get &lt;id&gt;</code> loads the full body of an <code>active</code> entry from the workspace scope (plus <code>shared</code> only if <em>both</em> daemon &amp; workspace enable it and trust is approved) and increments <code>useCount</code>.
+    </div>
+  </section>
+
+  <!-- HOW READING & WRITING WORK -->
+  <div class="grid-2">
+    <section class="sheet">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2>How Reading Works (Progressive Disclosure)</h2>
+        <span class="pill pill-signal">GET /broker/memory/*</span>
+      </div>
+      <ul class="step-list">
+        <li>
+          <div class="step-head"><span>1. <code>index</code> at session start</span><span class="pill pill-muted">no body</span></div>
+          <div class="step-meta">GET /broker/memory/index</div>
+          Server ranks <code>active</code> entries against the current task's title &amp; prompt and returns up to <code>indexLimit</code> (default <code>20</code>) titles, kinds, and tags. Agent-written text is <strong>never</strong> placed in the system prompt (only the fixed count <code>N</code>).
+        </li>
+        <li>
+          <div class="step-head"><span>2. <code>search "&lt;words&gt;" [--kind k]</code></span><span class="pill pill-muted">no body</span></div>
+          <div class="step-meta">GET /broker/memory/search?q=...</div>
+          Filters by optional <code>kind</code> and tokenizes terms (≥2 chars, stopwords stripped). Returns scored titles only so agents don't flood their context window.
+        </li>
+        <li>
+          <div class="step-head"><span>3. <code>get &lt;id&gt;</code> on demand</span><span class="pill pill-ok">useCount++</span></div>
+          <div class="step-meta">GET /broker/memory/entries/:id</div>
+          Returns the full body only for <code>status === "active"</code> inside the task's workspace scope — or <code>shared</code> if <code>daemon.allowShared</code> + <code>ldca.readShared</code> + <code>ldca trust</code> are all true. Increments <code>useCount</code> atomically.
+        </li>
+      </ul>
+      <div class="formula-box">score = (title_hits × 3) + (tag_hits × 2) + (body_hits × 1)
+      + importance_boost (0..0.4)
+      + recency_boost    (0..0.3, half-life 14d)
+      + use_boost        (0..0.3, capped at 10 reads)</div>
+    </section>
+
+    <section class="sheet">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2>How Writing, Updating &amp; Curation Work</h2>
+        <span class="pill pill-ok">POST / DELETE</span>
+      </div>
+      <ul class="step-list">
+        <li>
+          <div class="step-head"><span>1. Write body via stdin</span><span class="pill pill-muted">≤ 4096 B</span></div>
+          <div class="step-meta">node /tmp/ldca-session/ldca-memory.mjs save --kind ... --title "..." &lt;&lt;'EOF'</div>
+          Avoids shell quoting bugs. Per-task limit defaults to <code>20</code> writes/archives (counted from gateway audit events so it works across any backend).
+        </li>
+        <li>
+          <div class="step-head"><span>2. Unremovable secret gate + email redaction</span><span class="pill pill-err">422 reject</span></div>
+          Runs <strong>after</strong> any <code>beforeWrite</code> hook. Rejects private keys, provider keys, JWTs, credentialed URLs, secret assignments, and the live <code>LDCA_TASK_TOKEN</code> — naming only the pattern type, never logging the secret. Emails become <code>[redacted-email]</code>.
+        </li>
+        <li>
+          <div class="step-head"><span>3. Dedupe, conflict &amp; supersede</span><span class="pill pill-think">atomic</span></div>
+          Exact <code>contentHash</code> → returns existing row (<code>200 deduplicated</code>). Same normalized title → <code>409</code> with <code>existingId</code> so the agent uses <code>--supersedes &lt;id&gt;</code> or skips. Trusted saves supersede immediately; untrusted saves apply supersede only on operator promotion.
+        </li>
+        <li>
+          <div class="step-head"><span>4. Capacity eviction &amp; <code>forget</code></span><span class="pill pill-warn">LRU protect</span></div>
+          Above <code>maxEntriesPerScope</code> (default <code>500</code>), archives lowest <code>(useCount, importance, updatedMs)</code> rows with <code>trust="agent"</code>. <strong>Operator entries are never evicted.</strong> Agents can soft-archive via <code>forget &lt;id&gt;</code>; only operators can hard-delete.
+        </li>
+      </ul>
+    </section>
+  </div>
+
+  <!-- INTERACTIVE CONDITION SIMULATOR -->
+  <section class="sheet">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div>
+        <h2>Operating Conditions Simulator</h2>
+        <p class="sub" style="margin:0;">Test the exact rules implemented in <code>MemoryService</code>, <code>workspace-config.ts</code>, and <code>packages/agents/src/index.ts</code>.</p>
+      </div>
+      <span class="pill pill-signal">live rule check</span>
+    </div>
+
+    <div class="sim-grid">
+      <div class="sim-field">
+        <label for="sim-harness">Agent Harness</label>
+        <select id="sim-harness">
+          <option value="claude-code">claude-code</option>
+          <option value="codex-cli">codex-cli</option>
+          <option value="gemini-cli">gemini-cli</option>
+          <option value="antigravity-cli">antigravity-cli</option>
+          <option value="demo-builder">demo-builder</option>
+        </select>
+      </div>
+      <div class="sim-field">
+        <label for="sim-trigger">Task Trigger</label>
+        <select id="sim-trigger">
+          <option value="cli:manual">cli:manual (trusted)</option>
+          <option value="fs:inbox">fs:inbox (trusted)</option>
+          <option value="api:control">api:control (trusted)</option>
+          <option value="webhook:github">webhook:github (untrusted)</option>
+          <option value="restart:webhook">api:restart of webhook:github</option>
+          <option value="restart:cli">api:restart of cli:manual</option>
+        </select>
+      </div>
+      <div class="sim-field">
+        <label for="sim-daemon-en">daemon.memory.enabled</label>
+        <select id="sim-daemon-en">
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      </div>
+      <div class="sim-field">
+        <label for="sim-ws-en">ldca.yaml memory.enabled</label>
+        <select id="sim-ws-en">
+          <option value="true">true / omitted</option>
+          <option value="false">false</option>
+        </select>
+      </div>
+      <div class="sim-field">
+        <label for="sim-shared">Shared Scope Gate</label>
+        <select id="sim-shared">
+          <option value="off">daemon=false, ws=false</option>
+          <option value="daemon-only">daemon=true, ws=false</option>
+          <option value="untrusted">daemon=true, ws=true (no trust)</option>
+          <option value="all-on">daemon=true, ws=true + trusted</option>
+        </select>
+      </div>
+      <div class="sim-field">
+        <label for="sim-payload">Write Payload / Target</label>
+        <select id="sim-payload">
+          <option value="clean">Clean new note (&lt;= 4 KiB)</option>
+          <option value="email">Contains email address</option>
+          <option value="secret">Contains API key / JWT / token</option>
+          <option value="oversize">Body &gt; 4096 bytes</option>
+          <option value="dup">Exact duplicate content</option>
+          <option value="title-conflict">Same title, different body</option>
+          <option value="op-target">Supersede/archive operator entry</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="sim-out">
+      <div class="sim-card">
+        <div class="k">Injected Into Harness?</div>
+        <div id="out-injected" class="v">YES — helper + instruction</div>
+        <div id="out-injected-d" class="d"></div>
+      </div>
+      <div class="sim-card">
+        <div class="k">Can Read <code>shared</code> Scope?</div>
+        <div id="out-shared" class="v">NO</div>
+        <div id="out-shared-d" class="d"></div>
+      </div>
+      <div class="sim-card">
+        <div class="k">Write / Mutate Outcome</div>
+        <div id="out-write" class="v">201 active</div>
+        <div id="out-write-d" class="d"></div>
+      </div>
+      <div class="sim-card">
+        <div class="k">Harness Runtime Flags</div>
+        <div id="out-flags" class="v">bypassPermissions</div>
+        <div id="out-flags-d" class="d"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- HARNESS PARITY & PERMISSIONS TABLES -->
+  <section class="sheet">
+    <h3>Harness Delivery &amp; Parity</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th style="width:16%;">Adapter</th><th style="width:32%;">Instruction File</th><th>Headless Flags (memory ON)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>claude-code</code></td><td><code>/tmp/ldca-session/system-prompt.md</code></td><td><code>--permission-mode bypassPermissions</code></td></tr>
+          <tr>
+            <td><code>codex-cli</code></td>
+            <td><code>/tmp/ldca-session/codex/AGENTS.md</code></td>
+            <td>
+              <div class="flag-list">
+                <code>sandbox_mode="danger-full-access"</code>
+                <code>approval_policy="never"</code>
+                <code>[shell_environment_policy] ignore_default_excludes=true</code>
+              </div>
+            </td>
+          </tr>
+          <tr><td><code>gemini-cli</code></td><td><code>/tmp/ldca-session/home/.gemini/GEMINI.md</code></td><td><code>--approval-mode yolo</code> (unless overridden in <code>extraArgs</code>)</td></tr>
+          <tr><td><code>antigravity-cli</code></td><td><code>/tmp/ldca-session/home/.gemini/GEMINI.md</code></td><td><code>--dangerously-skip-permissions</code></td></tr>
+          <tr><td><code>demo-builder</code></td><td><em>Omitted</em></td><td>Deterministic JS runner; no memory helper delivered</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="sheet">
+    <h3>Scope &amp; Role Permissions</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Operation</th><th>Trusted Agent</th><th>Webhook Agent</th><th>Operator (UI / CLI / :4310)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Read workspace <code>active</code></td><td><span class="pill pill-ok">Yes</span></td><td><span class="pill pill-ok">Yes</span></td><td><span class="pill pill-ok">Yes (all statuses)</span></td></tr>
+          <tr><td>Read <code>shared</code></td><td><span class="pill pill-warn">Opt-in + trust</span></td><td><span class="pill pill-warn">Opt-in + trust</span></td><td><span class="pill pill-ok">Yes</span></td></tr>
+          <tr><td>Save new memory</td><td><span class="pill pill-ok">active</span></td><td><span class="pill pill-warn">pending</span></td><td><span class="pill pill-signal">active (trust=operator)</span></td></tr>
+          <tr><td>Write to <code>shared</code></td><td><span class="pill pill-err">Never</span></td><td><span class="pill pill-err">Never</span></td><td><span class="pill pill-ok">add / share</span></td></tr>
+          <tr><td>Supersede / archive <code>agent</code> active</td><td><span class="pill pill-ok">Yes</span></td><td><span class="pill pill-err">403 (deferred on promote)</span></td><td><span class="pill pill-ok">Yes</span></td></tr>
+          <tr><td>Supersede / archive <code>operator</code></td><td><span class="pill pill-err">403</span></td><td><span class="pill pill-err">403</span></td><td><span class="pill pill-ok">Yes</span></td></tr>
+          <tr><td>Hard delete (secret cleanup)</td><td><span class="pill pill-err">Never</span></td><td><span class="pill pill-err">Never</span></td><td><span class="pill pill-ok">Yes</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    LDCA Persistent Memory Contract · <code>packages/contracts/src/memory.ts</code> · <code>packages/gateway/src/memory/*</code> · <code>packages/agents/src/memory.ts</code>
+  </footer>
+</div>
+
+<script>
+const FLOW_INFO = {
+  read: {
+    color: "#0f5c99",
+    text: '<strong>Read Flow:</strong> Any enabled harness runs <code>node /tmp/ldca-session/ldca-memory.mjs index</code> or <code>search</code> (titles only — progressive disclosure). Calling <code>get &lt;id&gt;</code> loads the full body of an <code>active</code> entry from the workspace scope (plus <code>shared</code> only if <em>both</em> daemon &amp; workspace enable it and trust is approved) and increments <code>useCount</code>.',
+  },
+  "write-trusted": {
+    color: "#166b4f",
+    text: '<strong>Write (Trusted Trigger):</strong> Tasks from <code>cli:</code>, <code>fs:inbox</code>, or <code>api:control</code> pass <code>beforeWrite</code> → unremovable secret gate (<code>422</code>) → email redaction → byte/write caps → dedupe/title checks → saved immediately as <code>status="active"</code>, <code>trust="agent"</code>. Least-used agent rows archive automatically above capacity.',
+  },
+  "write-untrusted": {
+    color: "#8f5300",
+    text: '<strong>Write (Webhook Quarantine):</strong> Webhook tasks — and <code>api:restart</code> runs whose <code>metadata.originalTrigger.source</code> is untrusted — run the exact same secret/cap gates but persist as <code>status="pending"</code>. They stay invisible to all agents until an operator explicitly clicks <strong>Promote</strong> in the Memory tab or runs <code>ldca memory promote</code>.',
+  },
+  supersede: {
+    color: "#4c2889",
+    text: '<strong>Supersede / Forget:</strong> Passing <code>--supersedes &lt;id&gt;</code> replaces an outdated agent memory (immediately for trusted tasks, or atomically on promotion for webhook tasks). <code>forget &lt;id&gt;</code> soft-archives agent entries. Agents receive <code>403</code> if they target an <code>operator</code> memory.',
+  },
+};
+
+document.querySelectorAll(".mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    const flow = btn.getAttribute("data-flow");
+    const info = FLOW_INFO[flow];
+    document.getElementById("flow-note").innerHTML = info.text;
+    document.getElementById("flow-note").style.borderLeftColor = info.color;
+    ["anim-1", "anim-2", "anim-3"].forEach((id) => {
+      document.getElementById(id).setAttribute("stroke", info.color);
+    });
+  });
+});
+
+function updateSim() {
+  const harness = document.getElementById("sim-harness").value;
+  const trigger = document.getElementById("sim-trigger").value;
+  const dEn = document.getElementById("sim-daemon-en").value === "true";
+  const wEn = document.getElementById("sim-ws-en").value === "true";
+  const shared = document.getElementById("sim-shared").value;
+  const payload = document.getElementById("sim-payload").value;
+
+  const memOn = dEn && wEn && harness !== "demo-builder";
+  const injectedEl = document.getElementById("out-injected");
+  const injectedD = document.getElementById("out-injected-d");
+  if (!dEn || !wEn) {
+    injectedEl.textContent = "NO — memory disabled";
+    injectedEl.style.color = "#a4262c";
+    injectedD.textContent = "Broker /broker/memory/* returns 404; helper & instruction omitted.";
+  } else if (harness === "demo-builder") {
+    injectedEl.textContent = "NO — demo-builder omitted";
+    injectedEl.style.color = "#4e5e70";
+    injectedD.textContent = "Deterministic local JS runner does not use memory tools.";
+  } else {
+    injectedEl.textContent = "YES — helper + instruction";
+    injectedEl.style.color = "#166b4f";
+    injectedD.textContent = "Injected before ## Skills with integer count N only (no titles).";
+  }
+
+  const sharedEl = document.getElementById("out-shared");
+  const sharedD = document.getElementById("out-shared-d");
+  if (!memOn) {
+    sharedEl.textContent = "NO — memory off";
+    sharedEl.style.color = "#4e5e70";
+    sharedD.textContent = "Enable daemon & workspace memory first.";
+  } else if (shared === "all-on") {
+    sharedEl.textContent = "YES — read-only shared";
+    sharedEl.style.color = "#166b4f";
+    sharedD.textContent = "Agents can read shared entries; writes still go to workspace only.";
+  } else if (shared === "untrusted") {
+    sharedEl.textContent = "PENDING TRUST";
+    sharedEl.style.color = "#8f5300";
+    sharedD.textContent = "memoryScopes: +shared requires operator approval via ldca trust.";
+  } else {
+    sharedEl.textContent = "NO — workspace only";
+    sharedEl.style.color = "#4e5e70";
+    sharedD.textContent = "Needs daemon allowShared: true AND ldca.yaml readShared: true.";
+  }
+
+  const trusted = trigger === "cli:manual" || trigger === "fs:inbox" || trigger === "api:control" || trigger === "restart:cli";
+  const wEl = document.getElementById("out-write");
+  const wD = document.getElementById("out-write-d");
+  if (!memOn) {
+    wEl.textContent = "404 disabled";
+    wEl.style.color = "#4e5e70";
+    wD.textContent = "Broker rejects all memory calls when disabled.";
+  } else if (payload === "secret") {
+    wEl.textContent = "422 rejected (secret gate)";
+    wEl.style.color = "#a4262c";
+    wD.textContent = "Names pattern label only; matched value never logged or stored.";
+  } else if (payload === "oversize") {
+    wEl.textContent = "422 rejected (> 4096 B)";
+    wEl.style.color = "#a4262c";
+    wD.textContent = "Exceeds memory.limits.maxBodyBytes.";
+  } else if (payload === "dup") {
+    wEl.textContent = "200 deduplicated";
+    wEl.style.color = "#0f5c99";
+    wD.textContent = "Returns existing entry ID with matching contentHash.";
+  } else if (payload === "title-conflict") {
+    wEl.textContent = "409 title conflict";
+    wEl.style.color = "#8f5300";
+    wD.textContent = "Returns existingId; agent must use --supersedes <id> or skip.";
+  } else if (payload === "op-target") {
+    wEl.textContent = "403 forbidden";
+    wEl.style.color = "#a4262c";
+    wD.textContent = "Agents can never supersede or archive trust=operator memories.";
+  } else if (payload === "email") {
+    wEl.textContent = trusted ? "201 active (redacted)" : "201 pending (redacted)";
+    wEl.style.color = trusted ? "#166b4f" : "#8f5300";
+    wD.textContent = "Emails replaced with [redacted-email] before hashing & saving.";
+  } else {
+    wEl.textContent = trusted ? "201 active" : "201 pending (quarantined)";
+    wEl.style.color = trusted ? "#166b4f" : "#8f5300";
+    wD.textContent = trusted
+      ? "Immediately visible to future sessions in this workspace."
+      : "Invisible to agents until promoted (originalTrigger is untrusted).";
+  }
+
+  const fEl = document.getElementById("out-flags");
+  const fD = document.getElementById("out-flags-d");
+  if (harness === "codex-cli") {
+    fEl.textContent = memOn ? "danger-full-access" : "default read-only";
+    fD.textContent = memOn
+      ? "approval_policy='never' + ignore_default_excludes=true for LDCA_TASK_TOKEN."
+      : "No memory TOML overrides injected.";
+  } else if (harness === "gemini-cli") {
+    fEl.textContent = memOn ? "--approval-mode yolo" : "default ask_user";
+    fD.textContent = memOn
+      ? "Skipped only if extraArgs already sets an approval mode."
+      : "No memory approval flag injected.";
+  } else if (harness === "claude-code") {
+    fEl.textContent = "bypassPermissions";
+    fD.textContent = "--strict-mcp-config + --append-system-prompt-file.";
+  } else if (harness === "antigravity-cli") {
+    fEl.textContent = "skip-permissions";
+    fD.textContent = "GEMINI.md in /tmp/ldca-session/home/.gemini/.";
+  } else {
+    fEl.textContent = "deterministic JS";
+    fD.textContent = "Runs agent-bootstrap.mjs directly without a CLI harness.";
+  }
+}
+
+["sim-harness", "sim-trigger", "sim-daemon-en", "sim-ws-en", "sim-shared", "sim-payload"].forEach((id) => {
+  document.getElementById(id).addEventListener("change", updateSim);
+});
+updateSim();
+</script>
+</body>
+</html>

@@ -69,15 +69,16 @@ export function canonicalPathKey(p: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
+export function isSameOrInside(child: string, parent: string): boolean {
+  const kc = canonicalPathKey(child);
+  const kp = canonicalPathKey(parent);
+  if (kc === kp) return true;
+  const rel = path.relative(kp, kc);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 export function pathsOverlap(a: string, b: string): boolean {
-  const ka = canonicalPathKey(a);
-  const kb = canonicalPathKey(b);
-  if (ka === kb) return true;
-  const relAB = path.relative(ka, kb);
-  const relBA = path.relative(kb, ka);
-  const insideAB = relAB !== "" && !relAB.startsWith("..") && !path.isAbsolute(relAB);
-  const insideBA = relBA !== "" && !relBA.startsWith("..") && !path.isAbsolute(relBA);
-  return insideAB || insideBA;
+  return isSameOrInside(a, b) || isSameOrInside(b, a);
 }
 
 export function getWorkspaceOutputBundleDir(
@@ -107,16 +108,22 @@ async function getStoredInboxDir(db: WorkspaceDbPort, ws: WorkspaceRecord): Prom
   return path.join(ws.inputDir, ".ldca-inbox");
 }
 
+export function getDefaultRunsDir(ldcaHome: string): string {
+  return path.join(path.resolve(ldcaHome), "runs");
+}
+
 export async function validateWorkspacePaths(params: {
   db: WorkspaceDbPort;
   inputDir: string;
   inboxDir: string;
   outputDir: string;
+  workOutputDir?: string | null;
   ldcaHome: string;
   existingWorkspaces: WorkspaceRecord[];
   excludeWorkspaceId?: string;
 }): Promise<void> {
-  const { db, inputDir, inboxDir, outputDir, ldcaHome, existingWorkspaces, excludeWorkspaceId } = params;
+  const { db, inputDir, inboxDir, outputDir, workOutputDir, ldcaHome, existingWorkspaces, excludeWorkspaceId } = params;
+  const defaultRunsDir = getDefaultRunsDir(ldcaHome);
 
   if (pathsOverlap(inputDir, ldcaHome)) {
     throw new Error(`Workspace inputDir (${inputDir}) must not overlap LDCA_HOME (${ldcaHome})`);
@@ -124,11 +131,19 @@ export async function validateWorkspacePaths(params: {
   if (pathsOverlap(inboxDir, ldcaHome)) {
     throw new Error(`Workspace inboxDir (${inboxDir}) must not overlap LDCA_HOME (${ldcaHome})`);
   }
-  if (pathsOverlap(outputDir, ldcaHome)) {
-    throw new Error(`Workspace outputDir (${outputDir}) must not overlap LDCA_HOME (${ldcaHome})`);
+  if (pathsOverlap(outputDir, ldcaHome) && !isSameOrInside(outputDir, defaultRunsDir)) {
+    throw new Error(`Workspace outputDir (${outputDir}) must not overlap LDCA_HOME (${ldcaHome}) except under ${defaultRunsDir}`);
   }
-  if (pathsOverlap(inboxDir, outputDir)) {
-    throw new Error(`Workspace inboxDir (${inboxDir}) must not overlap outputDir (${outputDir})`);
+  if (isSameOrInside(outputDir, inboxDir)) {
+    throw new Error(`Workspace outputDir (${outputDir}) must not be inside or equal to inboxDir (${inboxDir})`);
+  }
+  if (workOutputDir) {
+    if (pathsOverlap(workOutputDir, ldcaHome) && !isSameOrInside(workOutputDir, defaultRunsDir)) {
+      throw new Error(`Workspace workOutputDir (${workOutputDir}) must not overlap LDCA_HOME (${ldcaHome}) except under ${defaultRunsDir}`);
+    }
+    if (isSameOrInside(workOutputDir, inboxDir)) {
+      throw new Error(`Workspace workOutputDir (${workOutputDir}) must not be inside or equal to inboxDir (${inboxDir})`);
+    }
   }
 
   for (const other of existingWorkspaces) {
@@ -139,14 +154,24 @@ export async function validateWorkspacePaths(params: {
         `Workspace inboxDir (${inboxDir}) overlaps workspace "${other.slug}" inboxDir (${otherInbox})`
       );
     }
-    if (pathsOverlap(inboxDir, other.outputDir)) {
+    if (isSameOrInside(other.outputDir, inboxDir)) {
       throw new Error(
         `Workspace inboxDir (${inboxDir}) overlaps workspace "${other.slug}" outputDir (${other.outputDir})`
       );
     }
-    if (pathsOverlap(outputDir, otherInbox)) {
+    if (isSameOrInside(outputDir, otherInbox)) {
       throw new Error(
         `Workspace outputDir (${outputDir}) overlaps workspace "${other.slug}" inboxDir (${otherInbox})`
+      );
+    }
+    if (other.workOutputDir && isSameOrInside(other.workOutputDir, inboxDir)) {
+      throw new Error(
+        `Workspace inboxDir (${inboxDir}) overlaps workspace "${other.slug}" workOutputDir (${other.workOutputDir})`
+      );
+    }
+    if (workOutputDir && isSameOrInside(workOutputDir, otherInbox)) {
+      throw new Error(
+        `Workspace workOutputDir (${workOutputDir}) overlaps workspace "${other.slug}" inboxDir (${otherInbox})`
       );
     }
   }
@@ -174,7 +199,7 @@ export async function initWorkspaceTemplate(
 version: 1
 name: "${slug}"
 inboxDir: ".ldca-inbox"
-# outputDir: "../ldca-output" # proposal only; confirmed via \`ldca attach --output <dir>\`
+# outputDir: ".ldca-output" # optional override; defaults to ~/.ldca/runs/ so repo stays clean
 
 defaults:
   agent: "demo-builder"
@@ -260,6 +285,7 @@ export async function attachWorkspace(params: {
   daemon: LoadedDaemonConfig;
   inputDir: string;
   outputDir?: string;
+  workOutputDir?: string | null;
   slug?: string;
   maxConcurrent?: number;
   weight?: number;
@@ -310,8 +336,14 @@ export async function attachWorkspace(params: {
   const outputDir = path.resolve(
     params.outputDir ??
       existingWs?.outputDir ??
-      (loaded.proposedOutputDir ? path.resolve(absInput, loaded.proposedOutputDir) : path.join(path.dirname(absInput), "ldca-output"))
+      (loaded.proposedOutputDir ? path.resolve(absInput, loaded.proposedOutputDir) : getDefaultRunsDir(daemon.ldcaHome))
   );
+  const workOutputDir =
+    params.workOutputDir === null
+      ? null
+      : params.workOutputDir?.trim()
+        ? path.resolve(params.workOutputDir.trim())
+        : existingWs?.workOutputDir ?? null;
 
   const maxConcurrent = params.maxConcurrent ?? existingWs?.maxConcurrent ?? 1;
   if (maxConcurrent > daemon.config.ceilings.maxConcurrentPerWorkspace) {
@@ -325,6 +357,7 @@ export async function attachWorkspace(params: {
     inputDir: absInput,
     inboxDir: loaded.inboxDir,
     outputDir,
+    workOutputDir,
     ldcaHome: daemon.ldcaHome,
     existingWorkspaces: existingAll,
     excludeWorkspaceId: targetId,
@@ -336,6 +369,7 @@ export async function attachWorkspace(params: {
     inputDir: absInput,
     inputKey,
     outputDir,
+    workOutputDir,
     configPath: loaded.configPath,
     activeConfigHash: loaded.configHash,
     approvedCapsJson: JSON.stringify(loaded.capabilities),

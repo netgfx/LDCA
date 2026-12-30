@@ -1,13 +1,16 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import type {
-  ContainerRunResult,
-  ContainerRunSpec,
-  HostProbe,
-  RuntimeAdapter,
-  TaskEnvelope,
-  VerificationResult,
+import {
+  ALLOWED_CREDENTIAL_ENV_KEYS,
+  type ContainerRunResult,
+  type ContainerRunSpec,
+  type HostProbe,
+  type RuntimeAdapter,
+  type TaskEnvelope,
+  type VerificationResult,
 } from "@ldca/contracts";
+
+const ALLOWED_CREDENTIAL_ENV_SET = new Set<string>(ALLOWED_CREDENTIAL_ENV_KEYS);
 
 const execFileAsync = promisify(execFile);
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -27,11 +30,14 @@ function runBinary(
     timeoutMs?: number;
     env?: NodeJS.ProcessEnv;
     onTimeout?: () => Promise<void> | void;
+    onStdoutChunk?: (chunk: string) => void;
+    onStderrChunk?: (chunk: string) => void;
   } = {}
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
       ...(opts.env ? { env: opts.env } : {}),
     });
     let stdout = "";
@@ -42,6 +48,11 @@ function runBinary(
 
     const append = (target: "stdout" | "stderr", chunk: string) => {
       if (target === "stdout") {
+        try {
+          opts.onStdoutChunk?.(chunk);
+        } catch {
+          // live log callbacks must never disrupt container execution
+        }
         if (stdout.length >= MAX_OUTPUT_BYTES) {
           if (!stdoutTruncated) {
             stdoutTruncated = true;
@@ -51,6 +62,11 @@ function runBinary(
         }
         stdout += chunk.slice(0, MAX_OUTPUT_BYTES - stdout.length);
       } else {
+        try {
+          opts.onStderrChunk?.(chunk);
+        } catch {
+          // live log callbacks must never disrupt container execution
+        }
         if (stderr.length >= MAX_OUTPUT_BYTES) {
           if (!stderrTruncated) {
             stderrTruncated = true;
@@ -109,18 +125,47 @@ function runBinary(
   });
 }
 
-async function detectRuntimeBin(preferred: "podman" | "docker"): Promise<"podman" | "docker"> {
+async function detectRuntimeBin(
+  preferred: "podman" | "docker"
+): Promise<{ bin: "podman" | "docker"; fallbackNotice: string | null }> {
   const order: Array<"podman" | "docker"> =
     preferred === "podman" ? ["podman", "docker"] : ["docker", "podman"];
+  let firstInstalled: "podman" | "docker" | null = null;
+  const failures: string[] = [];
+
   for (const bin of order) {
     try {
-      await execFileAsync(bin, ["--version"], { timeout: 5000 });
-      return bin;
+      await execFileAsync(bin, ["--version"], { timeout: 5000, windowsHide: true });
+      if (!firstInstalled) firstInstalled = bin;
     } catch {
-      // try next
+      failures.push(`${bin}: not found in PATH`);
+      continue;
+    }
+    try {
+      await execFileAsync(bin, ["info"], { timeout: 10_000, windowsHide: true });
+      const fallbackNotice =
+        bin !== preferred
+          ? `${preferred} unavailable (${failures.join("; ")}); falling back to ${bin}.`
+          : null;
+      return { bin, fallbackNotice };
+    } catch (err) {
+      const firstLine = (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0]?.trim() || "unreachable";
+      failures.push(`${bin}: daemon/machine unreachable (${firstLine})`);
     }
   }
+
+  if (firstInstalled) {
+    throw new Error(
+      `No reachable container runtime daemon. ${failures.join("; ")}. Start Podman (\`podman machine start\`) or Docker Desktop and retry.`
+    );
+  }
   throw new Error("Neither podman nor docker was found in PATH.");
+}
+
+export interface BuildImageOptions {
+  stream?: boolean;
+  buildArgs?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 /**
@@ -130,31 +175,38 @@ async function detectRuntimeBin(preferred: "podman" | "docker"): Promise<"podman
  */
 export class PodmanRuntimeAdapter implements RuntimeAdapter {
   private bin: "podman" | "docker" | null = null;
+  private fallbackNotice: string | null = null;
 
   constructor(private readonly preferred: "podman" | "docker" = "podman") {}
 
   private async getBin(): Promise<"podman" | "docker"> {
     if (!this.bin) {
-      this.bin = await detectRuntimeBin(this.preferred);
+      const detected = await detectRuntimeBin(this.preferred);
+      this.bin = detected.bin;
+      this.fallbackNotice = detected.fallbackNotice;
     }
     return this.bin;
   }
 
+  getFallbackNotice(): string | null {
+    return this.fallbackNotice;
+  }
+
   async probe(): Promise<HostProbe> {
     const bin = await this.getBin();
-    const { stdout: verOut } = await execFileAsync(bin, ["--version"], { timeout: 5000 });
+    const { stdout: verOut } = await execFileAsync(bin, ["--version"], { timeout: 5000, windowsHide: true });
 
     let rootless = false;
     let cgroupVersion = "unknown";
     let selinuxEnforcing = false;
-    let gatewayHost = "host.containers.internal";
+    let gatewayHost = bin === "docker" ? "host.docker.internal" : "host.containers.internal";
 
     if (bin === "podman") {
       try {
         const { stdout } = await execFileAsync(
           bin,
           ["info", "--format", "{{.Host.Security.Rootless}}|{{.Host.CgroupsVersion}}|{{.Host.Security.SELinuxEnabled}}"],
-          { timeout: 10000 }
+          { timeout: 10000, windowsHide: true }
         );
         const [r, cg, se] = stdout.trim().split("|");
         rootless = r === "true";
@@ -171,7 +223,7 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
           const { stdout: routeOut } = await execFileAsync(
             bin,
             ["machine", "ssh", "--", "ip", "route", "show", "default"],
-            { timeout: 10000 }
+            { timeout: 10000, windowsHide: true }
           );
           const match = routeOut.match(/default\s+via\s+(\d+\.\d+\.\d+\.\d+)/);
           if (match?.[1]) {
@@ -197,7 +249,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
 
   async ensureNetwork(name: string): Promise<void> {
     const bin = await this.getBin();
-    const check = await runBinary(bin, ["network", "exists", name], { timeoutMs: 8000 });
+    const probeCmd = bin === "podman" ? "exists" : "inspect";
+    const check = await runBinary(bin, ["network", probeCmd, name], { timeoutMs: 8000 });
     if (check.exitCode === 0) return;
     const res = await runBinary(bin, ["network", "create", name], { timeoutMs: 10000 });
     if (res.exitCode !== 0 && !res.stderr.includes("already exists")) {
@@ -207,7 +260,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
 
   async ensureVolume(name: string): Promise<void> {
     const bin = await this.getBin();
-    const check = await runBinary(bin, ["volume", "exists", name], { timeoutMs: 8000 });
+    const probeCmd = bin === "podman" ? "exists" : "inspect";
+    const check = await runBinary(bin, ["volume", probeCmd, name], { timeoutMs: 8000 });
     if (check.exitCode === 0) return;
     const res = await runBinary(bin, ["volume", "create", name], { timeoutMs: 10000 });
     if (res.exitCode !== 0 && !res.stderr.includes("already exists")) {
@@ -215,13 +269,58 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  async buildImage(tag: string, contextDir: string, containerfile: string): Promise<void> {
+  async buildImage(
+    tag: string,
+    contextDir: string,
+    containerfile: string,
+    opts: BuildImageOptions = {}
+  ): Promise<void> {
     const bin = await this.getBin();
-    const res = await runBinary(
-      bin,
-      ["build", "-t", tag, "-f", containerfile, contextDir],
-      { timeoutMs: 180_000 }
-    );
+    const args = ["build", "-t", tag, "-f", containerfile];
+    if (opts.buildArgs) {
+      for (const [key, value] of Object.entries(opts.buildArgs)) {
+        if (value !== undefined && value !== "") {
+          args.push("--build-arg", `${key}=${value}`);
+        }
+      }
+    }
+    args.push(contextDir);
+    const timeoutMs = opts.timeoutMs ?? 600_000;
+
+    if (opts.stream) {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(bin, args, {
+          stdio: ["ignore", "inherit", "inherit"],
+          windowsHide: true,
+        });
+        let settled = false;
+        const timer =
+          timeoutMs > 0
+            ? setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                child.kill("SIGKILL");
+                reject(new Error(`Container build for ${tag} timed out after ${timeoutMs}ms`));
+              }, timeoutMs)
+            : undefined;
+        child.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          reject(new Error(`Failed to invoke ${bin} build for ${tag}: ${err.message}`));
+        });
+        child.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (code === 0) resolve();
+          else reject(new Error(`Container build for ${tag} failed (${code ?? 1})`));
+        });
+      });
+      return;
+    }
+
+    const res = await runBinary(bin, args, { timeoutMs });
     if (res.exitCode !== 0) {
       throw new Error(`Container build failed (${res.exitCode}):\n${res.stderr}\n${res.stdout}`);
     }
@@ -235,7 +334,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
   /** Create a per-run --internal network with DNS disabled (falls back to --internal if unsupported). */
   async ensureInternalNetwork(name: string): Promise<void> {
     const bin = await this.getBin();
-    const check = await runBinary(bin, ["network", "exists", name], { timeoutMs: 8000 });
+    const probeCmd = bin === "podman" ? "exists" : "inspect";
+    const check = await runBinary(bin, ["network", probeCmd, name], { timeoutMs: 8000 });
     if (check.exitCode === 0) return;
     let res = await runBinary(bin, ["network", "create", "--internal", "--disable-dns", name], {
       timeoutMs: 10_000,
@@ -251,7 +351,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
   /** Check whether a local container image exists without pulling. */
   async imageExists(tag: string): Promise<boolean> {
     const bin = await this.getBin();
-    const res = await runBinary(bin, ["image", "exists", tag], { timeoutMs: 8_000 });
+    const probeCmd = bin === "podman" ? "exists" : "inspect";
+    const res = await runBinary(bin, ["image", probeCmd, tag], { timeoutMs: 8_000 });
     return res.exitCode === 0;
   }
 
@@ -278,8 +379,11 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     attempt: number;
     agentMode: string;
     subscriptionToken?: string;
+    credentialEnv?: Record<string, string>;
     extraEnv?: Record<string, string>;
     signal?: AbortSignal;
+    onStdoutChunk?: (chunk: string) => void;
+    onStderrChunk?: (chunk: string) => void;
   }): Promise<ContainerRunResult> {
     const bin = await this.getBin();
     const started = Date.now();
@@ -289,8 +393,14 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
         `Relay image "${params.relayImage}" not found. Build it with: ${bin} build -t ${params.relayImage} -f containers/Containerfile.relay containers`
       );
     }
+    const hasAgentImage = await this.imageExists(params.image);
+    if (!hasAgentImage) {
+      throw new Error(
+        `Agent image "${params.image}" not found on ${bin}. Run \`pnpm build-images\` (or \`pnpm build-images -- --agents\`) to build it before running tasks.`
+      );
+    }
 
-    const safeId = params.task.id.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48);
+    const safeId = params.task.id.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 48);
     const internalNet = `ldca-int-${safeId}`;
     const relayName = `ldca-relay-${safeId}`;
     const agentName = `ldca-agent-${safeId}`;
@@ -311,7 +421,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     });
     const detachedRelayArgs = ["run", "-d", ...relayRunArgs.slice(1)];
     if (bin === "docker" || process.platform === "linux") {
-      detachedRelayArgs.splice(detachedRelayArgs.length - 1, 0, "--add-host", "host.containers.internal:host-gateway");
+      const hostAlias = bin === "docker" ? "host.docker.internal" : "host.containers.internal";
+      detachedRelayArgs.splice(detachedRelayArgs.length - 1, 0, "--add-host", `${hostAlias}:host-gateway`);
     }
 
     const cleanup = async () => {
@@ -326,19 +437,114 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     params.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const relayStart = await runBinary(bin, detachedRelayArgs, { timeoutMs: 20_000 });
-      if (relayStart.exitCode !== 0) {
-        throw new Error(`Failed to start relay container ${relayName}: ${relayStart.stderr}`);
+      if (bin === "docker") {
+        // Attach the second network via `docker network connect` between create & start for cross-version Docker compatibility.
+        const singleNetArgs: string[] = ["create"];
+        let skippedHostNet = false;
+        for (let i = 1; i < relayRunArgs.length; i++) {
+          if (
+            !skippedHostNet &&
+            relayRunArgs[i] === "--network" &&
+            relayRunArgs[i + 1] === params.hostNetwork
+          ) {
+            skippedHostNet = true;
+            i++;
+            continue;
+          }
+          singleNetArgs.push(relayRunArgs[i]!);
+        }
+        singleNetArgs.splice(singleNetArgs.length - 1, 0, "--add-host", "host.docker.internal:host-gateway");
+        const created = await runBinary(bin, singleNetArgs, { timeoutMs: 20_000 });
+        if (created.exitCode !== 0) {
+          throw new Error(`Failed to create relay container ${relayName}: ${created.stderr}`);
+        }
+        const connected = await runBinary(bin, ["network", "connect", params.hostNetwork, relayName], {
+          timeoutMs: 10_000,
+        });
+        if (connected.exitCode !== 0) {
+          throw new Error(`Failed to connect relay container ${relayName} to ${params.hostNetwork}: ${connected.stderr}`);
+        }
+        const startedRelay = await runBinary(bin, ["start", relayName], { timeoutMs: 20_000 });
+        if (startedRelay.exitCode !== 0) {
+          throw new Error(`Failed to start relay container ${relayName}: ${startedRelay.stderr}`);
+        }
+      } else {
+        const relayStart = await runBinary(bin, detachedRelayArgs, { timeoutMs: 20_000 });
+        if (relayStart.exitCode !== 0) {
+          throw new Error(`Failed to start relay container ${relayName}: ${relayStart.stderr}`);
+        }
+      }
+
+      // Wait for relay to run and resolve its IP on the DNS-disabled internal network.
+      let relayIp: string | undefined;
+      const readyDeadline = Date.now() + 5_000;
+      let lastInspectErr = "";
+      while (Date.now() < readyDeadline) {
+        const insp = await runBinary(
+          bin,
+          ["inspect", "--format", "{{json .}}", relayName],
+          { timeoutMs: 8_000 }
+        );
+        if (insp.exitCode === 0) {
+          try {
+            const raw = JSON.parse(insp.stdout.trim()) as {
+              State?: { Running?: boolean; ExitCode?: number };
+              NetworkSettings?: {
+                Networks?: Record<string, { IPAddress?: string; GlobalIPv6Address?: string }>;
+              };
+            };
+            const obj = Array.isArray(raw) ? raw[0] : raw;
+            if (obj?.State && obj.State.Running === false) {
+              const relayLogs = await runBinary(bin, ["logs", relayName], { timeoutMs: 5_000 });
+              throw new Error(
+                `Relay container ${relayName} exited prematurely (code=${obj.State.ExitCode ?? "?"}): ${relayLogs.stderr || relayLogs.stdout}`.trim()
+              );
+            }
+            const netInfo = obj?.NetworkSettings?.Networks?.[internalNet];
+            const ip = netInfo?.IPAddress || netInfo?.GlobalIPv6Address;
+            if (ip) {
+              relayIp = ip;
+              break;
+            }
+          } catch (err) {
+            if (err instanceof Error && err.message.includes("exited prematurely")) {
+              throw err;
+            }
+            lastInspectErr = err instanceof Error ? err.message : String(err);
+          }
+        } else {
+          lastInspectErr = insp.stderr.trim();
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (!relayIp) {
+        throw new Error(
+          `Could not resolve ${relayName} IP on internal network ${internalNet}${lastInspectErr ? `: ${lastInspectErr}` : ""}`
+        );
       }
 
       // Brief readiness pause so relay HTTP listeners bind before agent fetches /broker/context.
       await new Promise((r) => setTimeout(r, 300));
+
+      const mergedCredEnv: Record<string, string> = {};
+      if (params.subscriptionToken) {
+        mergedCredEnv.CLAUDE_CODE_OAUTH_TOKEN = params.subscriptionToken;
+      }
+      if (params.credentialEnv) {
+        for (const [k, v] of Object.entries(params.credentialEnv)) {
+          if (ALLOWED_CREDENTIAL_ENV_SET.has(k) && v) {
+            mergedCredEnv[k] = v;
+          }
+        }
+      }
+      const credentialEnvKeys = Object.keys(mergedCredEnv);
 
       const agentArgs = this.buildIsolatedAgentRunArgs({
         name: agentName,
         image: params.image,
         internalNetwork: internalNet,
         relayHost: relayName,
+        relayIp,
         cpus: params.task.sandbox.cpus,
         memoryMb: params.task.sandbox.memoryMb,
         pidsLimit: params.task.sandbox.pidsLimit,
@@ -347,22 +553,22 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
         workspaceId: params.workspaceId,
         taskId: params.task.id,
         attempt: params.attempt,
-        hasSubscriptionToken: Boolean(params.subscriptionToken),
+        credentialEnvKeys,
         extraEnv: params.extraEnv,
       });
 
       const spawnEnv: NodeJS.ProcessEnv = {
         ...process.env,
         LDCA_TASK_TOKEN: params.taskToken,
+        ...mergedCredEnv,
       };
-      if (params.subscriptionToken) {
-        spawnEnv.CLAUDE_CODE_OAUTH_TOKEN = params.subscriptionToken;
-      }
 
       const res = await runBinary(bin, agentArgs, {
         timeoutMs: params.task.sandbox.timeoutSec * 1000,
         env: spawnEnv,
         onTimeout: cleanup,
+        onStdoutChunk: params.onStdoutChunk,
+        onStderrChunk: params.onStderrChunk,
       });
       return {
         exitCode: res.exitCode,
@@ -417,7 +623,7 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
       "--tmpfs",
-      "/tmp:rw,noexec,nosuid,size=16m",
+      "/tmp:rw,noexec,nosuid,size=16m,mode=1777",
       "--memory",
       "128m",
       "--pids-limit",
@@ -450,6 +656,7 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     image: string;
     internalNetwork: string;
     relayHost: string;
+    relayIp?: string;
     relayBrokerPort?: number;
     relayProxyPort?: number;
     cpus: number;
@@ -461,24 +668,37 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
     taskId: string;
     attempt: number;
     hasSubscriptionToken?: boolean;
+    credentialEnvKeys?: string[];
     extraEnv?: Record<string, string>;
   }): string[] {
     const brokerPort = params.relayBrokerPort ?? 4312;
     const proxyPort = params.relayProxyPort ?? 8888;
-    const proxyUrl = `http://${params.relayHost}:${proxyPort}`;
+    const connectHost = params.relayIp
+      ? params.relayIp.includes(":")
+        ? `[${params.relayIp}]`
+        : params.relayIp
+      : params.relayHost;
+    const proxyUrl = `http://${connectHost}:${proxyPort}`;
+    const noProxy = [
+      "127.0.0.1",
+      "localhost",
+      params.relayHost,
+      ...(params.relayIp ? [params.relayIp] : []),
+    ].join(",");
     const args: string[] = [
       "run",
       "--rm",
       "--init",
+      ...(params.image.startsWith("localhost/") ? ["--pull=never"] : []),
       "--name",
       params.name,
       "--read-only",
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
       "--tmpfs",
-      "/tmp:rw,noexec,nosuid,size=64m",
+      "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
       "--tmpfs",
-      "/tmp/ldca-session:rw,nosuid,size=64m",
+      "/tmp/ldca-session:rw,nosuid,size=64m,mode=1777",
       "--tmpfs",
       "/workspace:rw,nosuid,size=512m,mode=1777",
       "--cpus",
@@ -497,6 +717,7 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       `ldca.attempt=${params.attempt}`,
       "--network",
       params.internalNetwork,
+      ...(params.relayIp ? ["--add-host", `${params.relayHost}:${params.relayIp}`] : []),
       "-e",
       "HOME=/tmp/ldca-session/home",
       "-e",
@@ -504,12 +725,12 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       "-e",
       `HTTPS_PROXY=${proxyUrl}`,
       "-e",
-      `NO_PROXY=127.0.0.1,localhost,${params.relayHost}`,
+      `NO_PROXY=${noProxy}`,
     ];
 
     if (params.extraEnv) {
       for (const [k, v] of Object.entries(params.extraEnv)) {
-        if (k === "LDCA_GATEWAY_URL" || k === "LDCA_TASK_TOKEN" || k === "CLAUDE_CODE_OAUTH_TOKEN") {
+        if (k === "LDCA_GATEWAY_URL" || k === "LDCA_TASK_TOKEN" || ALLOWED_CREDENTIAL_ENV_SET.has(k)) {
           continue;
         }
         args.push("-e", `${k}=${v}`);
@@ -518,14 +739,19 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
 
     args.push(
       "-e",
-      `LDCA_GATEWAY_URL=http://${params.relayHost}:${brokerPort}`,
+      `LDCA_GATEWAY_URL=http://${connectHost}:${brokerPort}`,
       "-e",
       "LDCA_TASK_TOKEN",
       "-e",
       `LDCA_AGENT_MODE=${params.agentMode}`
     );
-    if (params.hasSubscriptionToken) {
-      args.push("-e", "CLAUDE_CODE_OAUTH_TOKEN");
+    const credKeys = new Set<string>();
+    if (params.hasSubscriptionToken) credKeys.add("CLAUDE_CODE_OAUTH_TOKEN");
+    for (const k of params.credentialEnvKeys ?? []) {
+      if (ALLOWED_CREDENTIAL_ENV_SET.has(k)) credKeys.add(k);
+    }
+    for (const k of credKeys) {
+      args.push("-e", k);
     }
     args.push(params.image, "node", "/bootstrap/agent-bootstrap.mjs");
     return args;
@@ -544,7 +770,7 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
       "--tmpfs",
-      "/tmp:rw,noexec,nosuid,size=64m",
+      "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
       "--tmpfs",
       "/workspace:rw,nosuid,size=256m,mode=1777",
       "--cpus",
@@ -559,7 +785,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
 
     // Cross-platform host gateway resolution
     if (bin === "docker" || process.platform === "linux") {
-      args.push("--add-host", "host.containers.internal:host-gateway");
+      const hostAlias = bin === "docker" ? "host.docker.internal" : "host.containers.internal";
+      args.push("--add-host", `${hostAlias}:host-gateway`);
     }
     if (bin === "podman" && process.platform === "linux" && spec.hostProbe.rootless) {
       args.push("--userns=keep-id");
@@ -591,6 +818,8 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       env: { ...process.env, LDCA_TASK_TOKEN: spec.taskToken },
       // Force-remove the container on timeout so it cannot keep running detached (B5).
       onTimeout: () => this.killContainer(containerName),
+      onStdoutChunk: spec.onStdoutChunk,
+      onStderrChunk: spec.onStderrChunk,
     });
     return {
       exitCode: res.exitCode,
@@ -629,7 +858,7 @@ export class PodmanRuntimeAdapter implements RuntimeAdapter {
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
       "--tmpfs",
-      "/tmp:rw,noexec,nosuid,size=32m",
+      "/tmp:rw,noexec,nosuid,size=32m,mode=1777",
       "--memory",
       "256m",
       "--pids-limit",

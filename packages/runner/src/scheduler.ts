@@ -136,6 +136,7 @@ export class WfqScheduler {
           inputDir: String(wsRow.input_dir),
           inputKey: String(wsRow.input_key),
           outputDir: String(wsRow.output_dir),
+          workOutputDir: wsRow.work_output_dir ? String(wsRow.work_output_dir) : null,
           configPath: String(wsRow.config_path),
           activeConfigHash: wsRow.active_config_hash ? String(wsRow.active_config_hash) : null,
           approvedCapsJson: String(wsRow.approved_caps_json),

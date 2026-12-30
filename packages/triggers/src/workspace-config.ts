@@ -42,6 +42,8 @@ const FORBIDDEN_ENV_EXACT = new Set([
   "USERPROFILE",
   "CLAUDE_CONFIG_DIR",
   "CODEX_HOME",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
   "SHELL",
   "TERM",
   "HTTP_PROXY",
@@ -56,6 +58,7 @@ const FORBIDDEN_ENV_PREFIXES = [
   "OPENAI_",
   "GEMINI_",
   "GOOGLE_",
+  "COPILOT_",
   "LD_",
 ];
 
@@ -427,6 +430,7 @@ export function isCapabilitySubset(
   checkSet("extraArgs", next.extraArgs, approved.extraArgs);
   checkSet("authModes", next.authModes, approved.authModes);
   checkSet("hooks", next.hooks, approved.hooks);
+  checkSet("memoryScopes", next.memoryScopes ?? [], approved.memoryScopes ?? []);
   if (next.maxCpus > approved.maxCpus) expansions.push(`maxCpus: ${approved.maxCpus} -> ${next.maxCpus}`);
   if (next.maxMemoryMb > approved.maxMemoryMb) expansions.push(`maxMemoryMb: ${approved.maxMemoryMb} -> ${next.maxMemoryMb}`);
   if (next.maxPidsLimit > approved.maxPidsLimit) expansions.push(`maxPidsLimit: ${approved.maxPidsLimit} -> ${next.maxPidsLimit}`);
@@ -537,11 +541,26 @@ export async function loadAndResolveWorkspaceConfig(params: {
     const ownGuardrails = await loadContainedResources(profile.guardrails, inputDir);
     const ownSkills = await loadContainedResources(profile.skills, inputDir);
 
+    if (profile.baseUrl) {
+      let parsedHost = "";
+      try {
+        parsedHost = new URL(profile.baseUrl).hostname;
+      } catch {
+        throw new Error(`Agent profile "${name}" has invalid baseUrl "${profile.baseUrl}"`);
+      }
+      if (!grantSet.has(parsedHost)) {
+        throw new Error(
+          `Agent profile "${name}" baseUrl host "${parsedHost}" is not granted by daemon.grants.egressAllowlist`
+        );
+      }
+    }
+
     agents[name] = {
       name,
       adapter,
       enabled: profile.enabled,
       ...(profile.model !== undefined ? { model: profile.model } : {}),
+      ...(profile.baseUrl !== undefined ? { baseUrl: profile.baseUrl } : {}),
       ...(profile.thinkingEffort !== undefined ? { thinkingEffort: profile.thinkingEffort } : {}),
       ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),
       ...(profile.maxTokens !== undefined ? { maxTokens: profile.maxTokens } : {}),
@@ -587,6 +606,16 @@ export async function loadAndResolveWorkspaceConfig(params: {
     visual: ws.defaults?.verify?.visual ?? daemonDefaults.verify.visual,
   };
 
+  const daemonMem = daemon.config.memory;
+  const resolvedMemory = {
+    enabled: daemonMem.enabled && (ws.memory?.enabled ?? true),
+    readShared: daemonMem.allowShared && Boolean(ws.memory?.readShared),
+    maxEntriesPerScope: daemonMem.limits.maxEntriesPerScope,
+    maxWritesPerTask: daemonMem.limits.maxWritesPerTask,
+    maxBodyBytes: daemonMem.limits.maxBodyBytes,
+    indexLimit: daemonMem.limits.indexLimit,
+  };
+
   const resolved: ResolvedFactoryConfig = {
     configPath,
     baseDir: inputDir,
@@ -630,8 +659,10 @@ export async function loadAndResolveWorkspaceConfig(params: {
     skills: globalSkills,
     mcps,
     rules: ws.rules,
+    ...(ws.memory !== undefined ? { memory: resolvedMemory } : {}),
   };
 
+  const memoryScopes = resolvedMemory.readShared ? ["shared"] : [];
   const capabilities: WorkspaceCapabilitySet = {
     egressAllowlist: sortedUnique(requestedEgress),
     mcpOrigins: sortedUnique(
@@ -649,11 +680,20 @@ export async function loadAndResolveWorkspaceConfig(params: {
     approvalBypassed: ws.rules.some((r) => !r.approvalRequired),
     verifyDisabled: mergedVerify.kind === "none",
     hooks: sortedUnique(Object.keys(ws.hooks)),
+    ...(memoryScopes.length > 0 ? { memoryScopes } : {}),
   };
 
   // Hash resolved config + full guardrail/skill contents so content edits trigger reload/trust check.
+  // Keep `memory` omitted from the hash when absent in ldca.yaml so existing hashes stay stable.
   const configHash = createHash("sha256")
-    .update(JSON.stringify({ resolved, capabilities, hooks: ws.hooks }))
+    .update(
+      JSON.stringify({
+        resolved,
+        capabilities,
+        hooks: ws.hooks,
+        ...(ws.memory !== undefined ? { memory: resolvedMemory } : {}),
+      })
+    )
     .digest("hex");
 
   return {

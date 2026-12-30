@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   RunManifestSchema,
   sanitizeArtifactFilename,
+  sanitizeArtifactRelPath,
   type AgentEvent,
   type RunManifest,
   type TaskEnvelope,
@@ -50,12 +51,18 @@ export async function writeArtifactBundle(params: {
   await mkdir(artifactsSubdir, { recursive: true });
 
   const artifactEntries: RunManifest["artifacts"] = [];
+  const artBaseResolved = path.resolve(artifactsSubdir);
   for (const item of params.stagedArtifacts) {
-    const safeName = sanitizeArtifactFilename(item.filename);
-    await writeFile(
-      path.join(artifactsSubdir, safeName),
-      params.stagedArtifacts.find((s) => s.filename === item.filename)?.content ?? item.content
-    );
+    const safeName = item.filename.includes("/")
+      ? sanitizeArtifactRelPath(item.filename)
+      : sanitizeArtifactFilename(item.filename);
+    const dest = path.resolve(artBaseResolved, safeName);
+    const rel = path.relative(artBaseResolved, dest);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`Artifact path escaped bundle directory: ${item.filename}`);
+    }
+    await mkdir(path.dirname(dest), { recursive: true });
+    await writeFile(dest, item.content);
     artifactEntries.push({
       filename: safeName,
       bytes: item.bytes,

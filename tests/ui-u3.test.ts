@@ -7,6 +7,7 @@ import {
   AuthSessionManager,
   createMultiWorkspaceHooksApp,
   FactoryDatabase,
+  hmacSha256Hex,
   startGatewayServer,
 } from "../packages/gateway/src/index.js";
 import { loadAndResolveWorkspaceConfig, loadDaemonConfig } from "../packages/triggers/src/index.js";
@@ -182,6 +183,48 @@ test("U3 launch routes: queue .task.json with label priority, configure hooks, s
       const lcJson = JSON.parse(lcText) as { hookSecrets: Record<string, { present: boolean }> };
       assert.equal(lcJson.hookSecrets[provider]?.present, true);
 
+      // Reveal requires valid session cookie + CSRF header (rejects unauthenticated / cross-origin)
+      const unauthReveal = await app.request(
+        `http://127.0.0.1:4320/api/workspaces/${workspace.id}/hook-secret/reveal`,
+        {
+          method: "POST",
+          headers: {
+            host: "127.0.0.1:4320",
+            origin: "http://127.0.0.1:4320",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ hookId: provider }),
+        }
+      );
+      assert.equal(unauthReveal.status, 403);
+
+      const crossOriginReveal = await app.request(
+        `http://127.0.0.1:4320/api/workspaces/${workspace.id}/hook-secret/reveal`,
+        {
+          method: "POST",
+          headers: {
+            host: "127.0.0.1:4320",
+            origin: "https://evil.example",
+            cookie: `ldca_ui_session=${sessionId}`,
+            "x-ldca-csrf": csrfToken,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ hookId: provider }),
+        }
+      );
+      assert.equal(crossOriginReveal.status, 403);
+
+      // Authenticated BFF reveal returns decrypted webhook secret with Cache-Control: no-store
+      const revealRes = await post(`/api/workspaces/${workspace.id}/hook-secret/reveal`, {
+        hookId: provider,
+      });
+      assert.equal(revealRes.status, 200);
+      assert.equal(revealRes.headers.get("cache-control"), "no-store");
+      const revealJson = (await revealRes.json()) as { ok: boolean; hookId: string; secret: string };
+      assert.equal(revealJson.ok, true);
+      assert.equal(revealJson.hookId, provider);
+      assert.equal(revealJson.secret, secretVal);
+
       // Fire real signed test ping -> expect 202 accepted from multi-workspace hooks router!
       const pingRes = await post(`/api/workspaces/${workspace.id}/test-hook`, {
         hookId: provider,
@@ -200,6 +243,95 @@ test("U3 launch routes: queue .task.json with label priority, configure hooks, s
 
     const storedTasks = await hooksDb.forWorkspace(workspace.id).listTasks({ limit: 50 });
     assert.equal(storedTasks.length, 3, "Expected 3 tasks created across GitHub, GitLab, and Generic test pings");
+
+    // 3. Reveal rejects missing hooks, empty hookId, and cannot read non-hook MCP vault entries
+    const mcpSecret = "mcp-must-stay-sealed-112233";
+    const mcpSave = await post("/api/auth/token", {
+      scope: workspace.id,
+      name: "linear",
+      strategy: "bearer",
+      token: mcpSecret,
+    });
+    assert.equal(mcpSave.status, 200);
+
+    const missingReveal = await post(`/api/workspaces/${workspace.id}/hook-secret/reveal`, {
+      hookId: "does-not-exist",
+    });
+    assert.equal(missingReveal.status, 404);
+
+    const emptyReveal = await post(`/api/workspaces/${workspace.id}/hook-secret/reveal`, {
+      hookId: "   ",
+    });
+    assert.equal(emptyReveal.status, 400);
+
+    const mcpRevealAttempt = await post(`/api/workspaces/${workspace.id}/hook-secret/reveal`, {
+      hookId: "linear",
+    });
+    assert.equal(mcpRevealAttempt.status, 404);
+    assert.equal((await mcpRevealAttempt.text()).includes(mcpSecret), false);
+
+    // 4. Configure GitHub hook for labeled + opened + edited; verify edited with label matches,
+    //    edited without label is ignored, and test-hook still returns 202.
+    const ghCfgMulti = await post(`/api/workspaces/${workspace.id}/configure-hook`, {
+      provider: "github",
+      hookId: "github",
+      label: "agent-ready",
+      cooldownMs: 0,
+      defaultAgent: "demo-builder",
+      approvalRequired: true,
+      githubActions: ["labeled", "opened", "edited"],
+    });
+    assert.equal(ghCfgMulti.status, 200);
+
+    const ghSecret = "hook-secret-github-99887766";
+    const sendSignedGh = async (deliveryId: string, bodyObj: unknown) => {
+      const raw = new TextEncoder().encode(JSON.stringify(bodyObj));
+      const sig = `sha256=${await hmacSha256Hex(ghSecret, raw)}`;
+      return fetch(`http://127.0.0.1:${hooksSrv.port}/w/${workspace.id}/hooks/github`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "issues",
+          "x-github-delivery": deliveryId,
+          "x-hub-signature-256": sig,
+        },
+        body: raw,
+      });
+    };
+
+    const editedWithLabel = await sendSignedGh("deliv-edited-1", {
+      action: "edited",
+      issue: { number: 77, title: "Updated issue", body: "New details", labels: [{ name: "agent-ready" }, { name: "bug" }] },
+    });
+    assert.equal(editedWithLabel.status, 202);
+    const editedJson = (await editedWithLabel.json()) as { accepted: boolean; priority: number };
+    assert.equal(editedJson.accepted, true);
+    assert.equal(editedJson.priority, 1, "bug label inside issue.labels should boost priority to p1");
+
+    const editedNoLabel = await sendSignedGh("deliv-edited-2", {
+      action: "edited",
+      issue: { number: 78, title: "Unrelated edit", body: "Typo fix", labels: [{ name: "docs" }] },
+    });
+    assert.equal(editedNoLabel.status, 202);
+    assert.equal(((await editedNoLabel.json()) as { accepted: boolean }).accepted, false);
+
+    const emptyActions = await post(`/api/workspaces/${workspace.id}/configure-hook`, {
+      provider: "github",
+      hookId: "github",
+      label: "agent-ready",
+      cooldownMs: 0,
+      defaultAgent: "demo-builder",
+      approvalRequired: true,
+      githubActions: [],
+    });
+    assert.equal(emptyActions.status, 400);
+
+    const multiPingRes = await post(`/api/workspaces/${workspace.id}/test-hook`, {
+      hookId: "github",
+      label: "agent-ready",
+    });
+    assert.equal(multiPingRes.status, 200);
+    assert.equal(((await multiPingRes.json()) as { status: number; response: { accepted: boolean } }).response.accepted, true);
   } finally {
     await hooksSrv.close();
     hooksDb.close();

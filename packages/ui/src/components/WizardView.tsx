@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
   CheckCircle2,
+  Copy,
   FolderSearch,
   KeyRound,
   Plus,
@@ -19,15 +20,32 @@ import {
   type WizardContext,
   type WorkspaceSummary,
 } from "../api";
+import {
+  buildGithubIssueTemplate,
+  buildGitlabIssueTemplate,
+  copyToClipboard,
+  extractRuleLabel,
+} from "../issue-templates";
+import { diagnoseLdcaIssue } from "../diagnostics";
+import { AgentAuthBanner } from "./AgentAuthBanner";
+import { DiagnosticCards } from "./DiagnosticCards";
 import { FolderPickerModal } from "./FolderPickerModal";
 import { VaultTokenModal } from "./VaultTokenModal";
 
 interface AgentDraft {
   name: string;
-  adapter: "demo-builder" | "claude-code" | "gemini-cli" | "codex-cli";
+  adapter:
+    | "demo-builder"
+    | "claude-code"
+    | "gemini-cli"
+    | "codex-cli"
+    | "antigravity-cli"
+    | "copilot-cli"
+    | "openai-compatible";
   enabled: boolean;
   imageAlias: string;
   model: string;
+  baseUrl: string;
   thinkingEffort: "" | "none" | "low" | "medium" | "high" | "max";
   temperature: string;
   maxTurns: string;
@@ -61,6 +79,7 @@ interface RuleDraft {
 
 interface WizardViewProps {
   editWorkspace?: WorkspaceSummary | null;
+  initialFolder?: string | null;
   onFinished: (workspace: WorkspaceSummary, openLaunch?: "task" | "webhooks") => void;
   onCancel: () => void;
 }
@@ -147,6 +166,7 @@ function defaultAgents(): AgentDraft[] {
       enabled: true,
       imageAlias: "",
       model: "",
+      baseUrl: "",
       thinkingEffort: "",
       temperature: "",
       maxTurns: "",
@@ -158,6 +178,7 @@ function defaultAgents(): AgentDraft[] {
       enabled: true,
       imageAlias: "",
       model: "claude-opus-5-6",
+      baseUrl: "",
       thinkingEffort: "high",
       temperature: "",
       maxTurns: "",
@@ -166,25 +187,46 @@ function defaultAgents(): AgentDraft[] {
   ];
 }
 
-export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewProps) {
+export function WizardView({ editWorkspace, initialFolder, onFinished, onCancel }: WizardViewProps) {
   const [step, setStep] = useState(0);
   const [ctx, setCtx] = useState<WizardContext | null>(null);
   const [sessions, setSessions] = useState<AuthSessionMeta[]>([]);
-  const [pickerTarget, setPickerTarget] = useState<"input" | "output" | null>(null);
-  const [tokenModal, setTokenModal] = useState<{ mcpName: string; scope: string; scopeLabel: string } | null>(null);
+  const [pickerTarget, setPickerTarget] = useState<"input" | "output" | "workOutput" | null>(null);
+  const [tokenModal, setTokenModal] = useState<{
+    mcpName: string;
+    scope: string;
+    scopeLabel: string;
+    helperNote?: string;
+    cliCommand?: string;
+  } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [copiedTplKey, setCopiedTplKey] = useState<string | null>(null);
 
   // Step 1
-  const [inputDir, setInputDir] = useState(editWorkspace?.inputDir ?? "");
+  const [inputDir, setInputDir] = useState(editWorkspace?.inputDir ?? initialFolder ?? "");
+  const [workOutputDir, setWorkOutputDir] = useState(editWorkspace?.workOutputDir ?? "");
+  const [useCustomWorkOutput, setUseCustomWorkOutput] = useState(Boolean(editWorkspace?.workOutputDir));
   const [outputDir, setOutputDir] = useState(editWorkspace?.outputDir ?? "");
+  const [useCustomOutput, setUseCustomOutput] = useState(false);
   const [slug, setSlug] = useState(editWorkspace?.slug ?? "");
   const [inboxDir, setInboxDir] = useState(".ldca-inbox");
   const [maxConcurrent, setMaxConcurrent] = useState(editWorkspace?.maxConcurrent ?? 1);
   const [format, setFormat] = useState<"yaml" | "json">("yaml");
   const [inspection, setInspection] = useState<InspectFolderResult | null>(null);
   const [existingWorkspaceId, setExistingWorkspaceId] = useState<string | undefined>(editWorkspace?.id);
+  const didHydrateRef = useRef(false);
+  const existingWsIdRef = useRef<string | undefined>(editWorkspace?.id);
+  const slugRef = useRef(editWorkspace?.slug ?? "");
+  const outputDirRef = useRef(editWorkspace?.outputDir ?? "");
+  existingWsIdRef.current = existingWorkspaceId;
+  slugRef.current = slug;
+  outputDirRef.current = outputDir;
+
+  const defaultRunsDir = ctx?.ldcaHome
+    ? `${ctx.ldcaHome.replace(/[\\/]+$/, "")}${ctx.ldcaHome.includes("\\") ? "\\runs" : "/runs"}`
+    : inspection?.defaultRunsDir ?? "";
 
   // Step 2
   const [defaultAgent, setDefaultAgent] = useState("demo-builder");
@@ -201,6 +243,8 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
   const [visualCheck, setVisualCheck] = useState(true);
   const [agents, setAgents] = useState<AgentDraft[]>(defaultAgents);
   const [newAgentName, setNewAgentName] = useState("");
+  const [newAgentAdapter, setNewAgentAdapter] = useState<AgentDraft["adapter"]>("antigravity-cli");
+  const [agentAddError, setAgentAddError] = useState<string | null>(null);
 
   // Step 3
   const [guardrails, setGuardrails] = useState<string[]>([]);
@@ -236,11 +280,12 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
     sharedMcpRefs: string[];
   } | null>(null);
 
-  const loadContext = useCallback(async () => {
+  const loadContext = useCallback(async (applyDaemonDefaults = false) => {
     const [wCtx, sessRes] = await Promise.all([api.getWizardContext(), api.listAuthSessions()]);
     setCtx(wCtx);
     setSessions(sessRes.sessions);
-    if (!editWorkspace) {
+    // Apply daemon defaults strictly once for brand-new blank folders; never overwrite hydrated YAML values!
+    if (applyDaemonDefaults && !didHydrateRef.current) {
       setDefaultAgent(wCtx.defaults.agent);
       setAuthMode(wCtx.grants.allowSubscriptionAuth ? wCtx.defaults.authMode : "gateway-proxy");
       setCpus(Math.min(wCtx.defaults.sandbox.cpus, wCtx.ceilings.cpus));
@@ -251,9 +296,10 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
         wCtx.defaults.sandbox.egressAllowlist.filter((h) => wCtx.grants.egressAllowlist.includes(h))
       );
     }
-  }, [editWorkspace]);
+  }, []);
 
   const hydrateFromExistingConfig = useCallback((raw: Record<string, unknown>, foundFormat: "yaml" | "json") => {
+    didHydrateRef.current = true;
     setFormat(foundFormat);
     if (typeof raw.inboxDir === "string") setInboxDir(raw.inboxDir);
     const defs = raw.defaults as Record<string, unknown> | undefined;
@@ -286,7 +332,15 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
         const adapter =
           typeof val.adapter === "string"
             ? val.adapter
-            : ["demo-builder", "claude-code", "gemini-cli", "codex-cli"].includes(name)
+            : [
+                  "demo-builder",
+                  "claude-code",
+                  "gemini-cli",
+                  "codex-cli",
+                  "antigravity-cli",
+                  "copilot-cli",
+                  "openai-compatible",
+                ].includes(name)
               ? name
               : "claude-code";
         nextAgents.push({
@@ -295,6 +349,7 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
           enabled: val.enabled !== false,
           imageAlias: typeof val.imageAlias === "string" ? val.imageAlias : "",
           model: typeof val.model === "string" ? val.model : "",
+          baseUrl: typeof val.baseUrl === "string" ? val.baseUrl : "",
           thinkingEffort: (typeof val.thinkingEffort === "string" ? val.thinkingEffort : "") as AgentDraft["thinkingEffort"],
           temperature: typeof val.temperature === "number" ? String(val.temperature) : "",
           maxTurns: typeof val.maxTurns === "number" ? String(val.maxTurns) : "",
@@ -365,7 +420,12 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
   }, []);
 
   const inspect = useCallback(
-    async (dir: string, outOverride?: string, hydrate = false) => {
+    async (
+      dir: string,
+      outOverride?: string,
+      hydrate = false,
+      workOutOverride?: string | null
+    ) => {
       if (!dir.trim()) return;
       setBusy(true);
       setErrorMsg(null);
@@ -373,21 +433,53 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
         const res = await api.inspectFolder({
           inputDir: dir.trim(),
           outputDir: outOverride?.trim() || undefined,
-          excludeWorkspaceId: existingWorkspaceId,
+          workOutputDir: workOutOverride === undefined ? undefined : workOutOverride,
+          excludeWorkspaceId: existingWsIdRef.current,
         });
         setInspection(res);
-        if (res.alreadyAttached) {
-          setExistingWorkspaceId(res.alreadyAttached.id);
-          setSlug(res.alreadyAttached.slug);
-        } else if (!slug) {
-          setSlug(res.suggestedSlug);
-        }
-        if (!outOverride && !outputDir) {
-          setOutputDir(res.suggestedOutputDir);
-        }
-        if (hydrate && res.existingConfig) {
-          hydrateFromExistingConfig(res.existingConfig, res.existingFormat);
-          setStatusMsg(`Loaded existing ${res.existingConfigFile} into wizard for editing.`);
+        if (hydrate) {
+          const normPath = (p: string) => p.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+          const defaultRuns =
+            res.defaultRunsDir ||
+            (ctx?.ldcaHome ? `${ctx.ldcaHome.replace(/[\\/]+$/, "")}/runs` : "");
+          const resolvedOut = res.alreadyAttached?.outputDir || res.suggestedOutputDir;
+          const resolvedWorkOut =
+            workOutOverride === null
+              ? ""
+              : workOutOverride?.trim() || res.alreadyAttached?.workOutputDir || "";
+          if (res.alreadyAttached) {
+            setExistingWorkspaceId(res.alreadyAttached.id);
+            setSlug(res.alreadyAttached.slug);
+            setMaxConcurrent(res.alreadyAttached.maxConcurrent);
+            setOutputDir(resolvedOut);
+            setWorkOutputDir(resolvedWorkOut);
+            setUseCustomWorkOutput(Boolean(resolvedWorkOut));
+          } else {
+            setExistingWorkspaceId(undefined);
+            setSlug(res.suggestedSlug);
+            setOutputDir(resolvedOut);
+            setWorkOutputDir(resolvedWorkOut);
+            setUseCustomWorkOutput(Boolean(resolvedWorkOut));
+          }
+          if (resolvedOut && defaultRuns && normPath(resolvedOut) !== normPath(defaultRuns)) {
+            setUseCustomOutput(true);
+          } else if (res.existingConfig && typeof res.existingConfig.outputDir === "string") {
+            setUseCustomOutput(true);
+          } else {
+            setUseCustomOutput(false);
+          }
+          if (res.existingConfig) {
+            hydrateFromExistingConfig(res.existingConfig, res.existingFormat);
+            setStatusMsg(
+              `Pre-filled form from existing ${res.existingConfigFile} — edit any values below and save.`
+            );
+          } else {
+            didHydrateRef.current = false;
+            setStatusMsg(null);
+          }
+        } else {
+          if (!slugRef.current) setSlug(res.suggestedSlug);
+          if (!outOverride && !outputDirRef.current) setOutputDir(res.suggestedOutputDir);
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -395,19 +487,24 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
         setBusy(false);
       }
     },
-    [existingWorkspaceId, hydrateFromExistingConfig, outputDir, slug]
+    [ctx?.ldcaHome, hydrateFromExistingConfig]
   );
 
+  // Run strictly once on mount so updating slug/outputDir/existingWorkspaceId NEVER re-runs loadContext() and clobbers hydrated YAML.
   useEffect(() => {
-    void loadContext()
+    const startDir = editWorkspace?.inputDir ?? initialFolder ?? "";
+    const startOut = editWorkspace?.outputDir ?? undefined;
+    const startWorkOut = editWorkspace?.workOutputDir ?? undefined;
+    void loadContext(!startDir)
       .then(() => {
-        if (editWorkspace?.inputDir) {
-          return inspect(editWorkspace.inputDir, editWorkspace.outputDir, true);
+        if (startDir) {
+          return inspect(startDir, startOut, true, startWorkOut);
         }
         return undefined;
       })
       .catch((err) => setErrorMsg(err instanceof Error ? err.message : String(err)));
-  }, [editWorkspace, inspect, loadContext]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const buildDraftConfig = useCallback(() => {
     const agentsObj: Record<string, Record<string, unknown>> = {};
@@ -419,6 +516,7 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
       };
       if (a.imageAlias.trim()) entry.imageAlias = a.imageAlias.trim();
       if (a.model.trim()) entry.model = a.model.trim();
+      if (a.baseUrl.trim()) entry.baseUrl = a.baseUrl.trim();
       if (a.thinkingEffort) entry.thinkingEffort = a.thinkingEffort;
       if (a.temperature.trim() !== "") entry.temperature = Number(a.temperature);
       if (a.maxTurns.trim() !== "") entry.maxTurns = Number(a.maxTurns);
@@ -537,10 +635,13 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
 
   const runValidate = useCallback(async () => {
     setErrorMsg(null);
+    const effectiveOut = useCustomOutput ? outputDir.trim() : defaultRunsDir || undefined;
+    const effectiveWorkOut = useCustomWorkOutput && workOutputDir.trim() ? workOutputDir.trim() : null;
     try {
       const res = await api.validateWizard({
         inputDir,
-        outputDir,
+        outputDir: effectiveOut,
+        workOutputDir: effectiveWorkOut,
         maxConcurrent,
         format,
         config: buildDraftConfig(),
@@ -550,7 +651,18 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [buildDraftConfig, existingWorkspaceId, format, inputDir, maxConcurrent, outputDir]);
+  }, [
+    buildDraftConfig,
+    defaultRunsDir,
+    existingWorkspaceId,
+    format,
+    inputDir,
+    maxConcurrent,
+    outputDir,
+    useCustomOutput,
+    useCustomWorkOutput,
+    workOutputDir,
+  ]);
 
   useEffect(() => {
     if (step === 4) {
@@ -562,10 +674,13 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
     setBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
+    const effectiveOut = useCustomOutput ? outputDir.trim() : defaultRunsDir || undefined;
+    const effectiveWorkOut = useCustomWorkOutput && workOutputDir.trim() ? workOutputDir.trim() : null;
     try {
       const res = await api.applyWizard({
         inputDir,
-        outputDir,
+        outputDir: effectiveOut,
+        workOutputDir: effectiveWorkOut,
         slug,
         maxConcurrent,
         format,
@@ -642,9 +757,11 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
         </div>
         <div className="font-mono-tech space-y-1 border border-[#b4dccb] bg-[#e8f5ef] p-4 text-xs text-[#17212b]">
           <div>workspace: <strong>{appliedResult.workspace.slug}</strong> ({appliedResult.workspace.id})</div>
+          <div>project:   {appliedResult.workspace.inputDir}</div>
           <div>config:    {appliedResult.configPath}</div>
           <div>inbox:     {appliedResult.inboxDir}</div>
-          <div>output:    {appliedResult.workspace.outputDir}</div>
+          <div>work out:  {appliedResult.workspace.workOutputDir || "default (branch in repo; checkout under Logs & Artifacts/worktrees)"}</div>
+          <div>artifacts: {appliedResult.workspace.outputDir}</div>
         </div>
         {appliedResult.sharedMcpRefs.length > 0 && (
           <div className="border border-[#e4c992] bg-[#fdf5e4] px-4 py-3 text-xs text-[#8f5300]">
@@ -725,9 +842,11 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
       <section className="sheet p-5 space-y-4">
         {step === 0 && (
           <>
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-[#17212b]">Input Folder (repo or task inbox)</label>
+                <label className="block text-xs font-semibold text-[#17212b]">
+                  Project Folder (your repo)
+                </label>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -737,27 +856,223 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
                     placeholder="E:\Projects\my-repo"
                     className="font-mono-tech flex-1 border border-[#9fb0c2] bg-white px-2.5 py-1.5 text-xs"
                   />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!inputDir.trim() || busy}
+                    onClick={() => void inspect(inputDir, undefined, true)}
+                  >
+                    Load Existing
+                  </button>
                   <button type="button" className="btn" onClick={() => setPickerTarget("input")}>
                     <FolderSearch size={13} /> Browse
                   </button>
                 </div>
+                <p className="m-0 text-[11px] text-[#4e5e70]">
+                  Agent code changes are returned to this repository on a native{" "}
+                  <span className="font-mono-tech text-[#17212b]">git worktree</span> branch
+                  (leaving your checked-out branch clean until you merge).
+                </p>
               </div>
 
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-[#17212b]">Output Folder (bundles &amp; artifacts)</label>
-                <div className="flex gap-2">
+              <div className="border border-[#d0d9e2] bg-[#f6f8fa] px-3 py-2.5 text-xs space-y-2.5">
+                <label className="flex flex-wrap items-center gap-2 cursor-pointer font-medium text-[#17212b]">
                   <input
-                    type="text"
-                    value={outputDir}
-                    onChange={(e) => setOutputDir(e.target.value)}
-                    onBlur={() => void inspect(inputDir, outputDir, false)}
-                    placeholder="E:\Projects\ldca-output"
-                    className="font-mono-tech flex-1 border border-[#9fb0c2] bg-white px-2.5 py-1.5 text-xs"
+                    type="checkbox"
+                    checked={useCustomWorkOutput}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setUseCustomWorkOutput(next);
+                      if (!next) {
+                        setWorkOutputDir("");
+                        if (inputDir.trim()) {
+                          void inspect(inputDir, useCustomOutput ? outputDir : undefined, false, null);
+                        }
+                      }
+                    }}
                   />
-                  <button type="button" className="btn" onClick={() => setPickerTarget("output")}>
-                    <FolderSearch size={13} /> Browse
-                  </button>
-                </div>
+                  <span>Use a custom Work Output folder</span>
+                  <span className="text-[11px] font-normal text-[#4e5e70]">
+                    (actual requested work — worktree checkouts &amp; deliverable files)
+                  </span>
+                </label>
+
+                {useCustomWorkOutput ? (
+                  <div className="space-y-1.5 pl-5">
+                    <label className="block text-[11px] font-semibold text-[#17212b]">
+                      Work Output Folder (code worktrees &amp; deliverable files)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={workOutputDir}
+                        onChange={(e) => setWorkOutputDir(e.target.value)}
+                        onBlur={() =>
+                          void inspect(
+                            inputDir,
+                            useCustomOutput ? outputDir : undefined,
+                            false,
+                            workOutputDir.trim() || null
+                          )
+                        }
+                        placeholder="E:\Projects\my-work-output"
+                        className="font-mono-tech flex-1 border border-[#9fb0c2] bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <button type="button" className="btn" onClick={() => setPickerTarget("workOutput")}>
+                        <FolderSearch size={13} /> Browse
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#4e5e70]">
+                      <span>Quick pick:</span>
+                      {inputDir.trim() && (
+                        <button
+                          type="button"
+                          className="cursor-pointer underline hover:text-[#0f5c99]"
+                          onClick={() => {
+                            const sep = inputDir.includes("\\") ? "\\" : "/";
+                            const next = `${inputDir.replace(/[\\/]+$/, "")}${sep}.ldca-work`;
+                            setWorkOutputDir(next);
+                            void inspect(inputDir, useCustomOutput ? outputDir : undefined, false, next);
+                          }}
+                        >
+                          &lt;project&gt;/.ldca-work
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="cursor-pointer underline hover:text-[#0f5c99]"
+                        onClick={() => {
+                          setWorkOutputDir("");
+                          setUseCustomWorkOutput(false);
+                          if (inputDir.trim()) {
+                            void inspect(inputDir, useCustomOutput ? outputDir : undefined, false, null);
+                          }
+                        }}
+                      >
+                        Reset to default
+                      </button>
+                    </div>
+                    <p className="m-0 text-[11px] text-[#4e5e70]">
+                      Git repos create worktrees under{" "}
+                      <span className="font-mono-tech text-[#17212b]">&lt;folder&gt;/&lt;slug&gt;--&lt;id6&gt;/worktrees/&lt;taskId&gt;</span>{" "}
+                      (branch stays visible in your repo). Non-git or isolated runs copy deliverable files there.
+                    </p>
+                  </div>
+                ) : (
+                  <p className="m-0 pl-5 text-[11px] text-[#4e5e70]">
+                    Leave unchecked to keep git changes on a native branch inside your repo (worktree checkout
+                    folder lives alongside Logs &amp; Artifacts). Check above to place requested work in its own folder.
+                  </p>
+                )}
+              </div>
+
+              <div className="border border-[#d0d9e2] bg-[#f6f8fa] px-3 py-2.5 text-xs space-y-2.5">
+                <label className="flex flex-wrap items-center gap-2 cursor-pointer font-medium text-[#17212b]">
+                  <input
+                    type="checkbox"
+                    checked={useCustomOutput}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setUseCustomOutput(next);
+                      if (!next && defaultRunsDir) {
+                        setOutputDir(defaultRunsDir);
+                        if (inputDir.trim()) {
+                          void inspect(
+                            inputDir,
+                            defaultRunsDir,
+                            false,
+                            useCustomWorkOutput ? workOutputDir.trim() || null : null
+                          );
+                        }
+                      }
+                    }}
+                  />
+                  <span>Use a custom Logs &amp; Artifacts folder</span>
+                  <span className="font-mono-tech text-[11px] font-normal text-[#4e5e70]">
+                    (side-effects; default: {defaultRunsDir || "~/.ldca/runs"})
+                  </span>
+                </label>
+
+                {useCustomOutput ? (
+                  <div className="space-y-1.5 pl-5">
+                    <label className="block text-[11px] font-semibold text-[#17212b]">
+                      Logs &amp; Artifacts Folder (logs, manifests, patches &amp; screenshots)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={outputDir}
+                        onChange={(e) => setOutputDir(e.target.value)}
+                        onBlur={() =>
+                          void inspect(
+                            inputDir,
+                            outputDir,
+                            false,
+                            useCustomWorkOutput ? workOutputDir.trim() || null : null
+                          )
+                        }
+                        placeholder="E:\Projects\ldca-logs"
+                        className="font-mono-tech flex-1 border border-[#9fb0c2] bg-white px-2.5 py-1.5 text-xs"
+                      />
+                      <button type="button" className="btn" onClick={() => setPickerTarget("output")}>
+                        <FolderSearch size={13} /> Browse
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#4e5e70]">
+                      <span>Quick pick:</span>
+                      {inputDir.trim() && (
+                        <button
+                          type="button"
+                          className="cursor-pointer underline hover:text-[#0f5c99]"
+                          onClick={() => {
+                            const sep = inputDir.includes("\\") ? "\\" : "/";
+                            const next = `${inputDir.replace(/[\\/]+$/, "")}${sep}.ldca-output`;
+                            setOutputDir(next);
+                            void inspect(
+                              inputDir,
+                              next,
+                              false,
+                              useCustomWorkOutput ? workOutputDir.trim() || null : null
+                            );
+                          }}
+                        >
+                          &lt;project&gt;/.ldca-output
+                        </button>
+                      )}
+                      {defaultRunsDir && (
+                        <button
+                          type="button"
+                          className="cursor-pointer underline hover:text-[#0f5c99]"
+                          onClick={() => {
+                            setOutputDir(defaultRunsDir);
+                            setUseCustomOutput(false);
+                            if (inputDir.trim()) {
+                              void inspect(
+                                inputDir,
+                                defaultRunsDir,
+                                false,
+                                useCustomWorkOutput ? workOutputDir.trim() || null : null
+                              );
+                            }
+                          }}
+                        >
+                          Reset to default ({defaultRunsDir})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="m-0 pl-5 text-[11px] text-[#4e5e70]">
+                    Run side-effects (<span className="font-mono-tech">logs.txt</span>,{" "}
+                    <span className="font-mono-tech">events.jsonl</span>,{" "}
+                    <span className="font-mono-tech">manifest.json</span>,{" "}
+                    <span className="font-mono-tech">patch.diff</span>, screenshots) stay tucked in{" "}
+                    <span className="font-mono-tech text-[#17212b]">
+                      {outputDir || defaultRunsDir || "~/.ldca/runs"}
+                    </span>{" "}
+                    (browsable in the <strong>Runs</strong> tab). Check above to store them elsewhere.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -989,41 +1304,182 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-[#17212b]">Agent Profiles</span>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={newAgentAdapter}
+                    onChange={(e) => {
+                      setNewAgentAdapter(e.target.value as AgentDraft["adapter"]);
+                      setAgentAddError(null);
+                    }}
+                    className="border border-[#9fb0c2] bg-white px-2 py-1 text-xs"
+                    aria-label="Adapter for new profile"
+                  >
+                    <option value="antigravity-cli">antigravity-cli</option>
+                    <option value="codex-cli">codex-cli</option>
+                    <option value="gemini-cli">gemini-cli</option>
+                    <option value="copilot-cli">copilot-cli</option>
+                    <option value="openai-compatible">openai-compatible</option>
+                    <option value="claude-code">claude-code</option>
+                    <option value="demo-builder">demo-builder</option>
+                  </select>
                   <input
                     type="text"
                     value={newAgentName}
-                    onChange={(e) => setNewAgentName(e.target.value)}
-                    placeholder="Custom profile name"
-                    className="font-mono-tech border border-[#9fb0c2] bg-white px-2 py-1 text-xs"
+                    onChange={(e) => {
+                      setNewAgentName(e.target.value);
+                      setAgentAddError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        const desired = newAgentName.trim();
+                        if (desired && agents.some((a) => a.name === desired)) {
+                          setAgentAddError(`Profile "${desired}" already exists. Choose a different name.`);
+                          return;
+                        }
+                        let name = desired || newAgentAdapter;
+                        if (!desired) {
+                          let n = 2;
+                          while (agents.some((a) => a.name === name)) {
+                            name = `${newAgentAdapter}-${n++}`;
+                          }
+                        }
+                        const matchedAlias =
+                          newAgentAdapter !== "openai-compatible" &&
+                          newAgentAdapter !== "demo-builder" &&
+                          (ctx?.imageAliases ?? []).includes(newAgentAdapter)
+                            ? newAgentAdapter
+                            : "";
+                        setAgents([
+                          ...agents,
+                          {
+                            name,
+                            adapter: newAgentAdapter,
+                            enabled: true,
+                            imageAlias: matchedAlias,
+                            model: "",
+                            baseUrl: "",
+                            thinkingEffort: newAgentAdapter === "demo-builder" ? "" : "medium",
+                            temperature: "",
+                            maxTurns: "",
+                            systemPrompt: "",
+                          },
+                        ]);
+                        setNewAgentName("");
+                        setAgentAddError(null);
+                      }
+                    }}
+                    placeholder={`Profile name (default: ${newAgentAdapter})`}
+                    className="font-mono-tech border border-[#9fb0c2] bg-white px-2 py-1 text-xs min-w-[210px]"
                   />
                   <button
                     type="button"
-                    className="btn px-2 py-1"
+                    className="btn btn-primary px-2.5 py-1"
                     onClick={() => {
-                      const name = newAgentName.trim();
-                      if (!name || agents.some((a) => a.name === name)) return;
+                      const desired = newAgentName.trim();
+                      if (desired && agents.some((a) => a.name === desired)) {
+                        setAgentAddError(`Profile "${desired}" already exists. Choose a different name.`);
+                        return;
+                      }
+                      let name = desired || newAgentAdapter;
+                      if (!desired) {
+                        let n = 2;
+                        while (agents.some((a) => a.name === name)) {
+                          name = `${newAgentAdapter}-${n++}`;
+                        }
+                      }
+                      const matchedAlias =
+                        newAgentAdapter !== "openai-compatible" &&
+                        newAgentAdapter !== "demo-builder" &&
+                        (ctx?.imageAliases ?? []).includes(newAgentAdapter)
+                          ? newAgentAdapter
+                          : "";
                       setAgents([
                         ...agents,
                         {
                           name,
-                          adapter: "claude-code",
+                          adapter: newAgentAdapter,
                           enabled: true,
-                          imageAlias: "",
+                          imageAlias: matchedAlias,
                           model: "",
-                          thinkingEffort: "medium",
+                          baseUrl: "",
+                          thinkingEffort: newAgentAdapter === "demo-builder" ? "" : "medium",
                           temperature: "",
                           maxTurns: "",
                           systemPrompt: "",
                         },
                       ]);
                       setNewAgentName("");
+                      setAgentAddError(null);
                     }}
                   >
                     <Plus size={12} /> Add Profile
                   </button>
                 </div>
               </div>
+
+              {(() => {
+                const presets: AgentDraft["adapter"][] = [
+                  "claude-code",
+                  "codex-cli",
+                  "gemini-cli",
+                  "antigravity-cli",
+                  "copilot-cli",
+                  "openai-compatible",
+                ];
+                const missing = presets.filter((ad) => !agents.some((a) => a.adapter === ad));
+                if (missing.length === 0 && !agentAddError) return null;
+                return (
+                  <div className="space-y-1.5">
+                    {missing.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#4e5e70]">
+                        <span>Quick add:</span>
+                        {missing.map((ad) => (
+                          <button
+                            key={ad}
+                            type="button"
+                            className="pill pill-muted hover:border-[#0f5c99] hover:text-[#0f5c99] cursor-pointer"
+                            onClick={() => {
+                              let name: string = ad;
+                              let n = 2;
+                              while (agents.some((a) => a.name === name)) {
+                                name = `${ad}-${n++}`;
+                              }
+                              const matchedAlias =
+                                ad !== "openai-compatible" && (ctx?.imageAliases ?? []).includes(ad)
+                                  ? ad
+                                  : "";
+                              setAgents([
+                                ...agents,
+                                {
+                                  name,
+                                  adapter: ad,
+                                  enabled: true,
+                                  imageAlias: matchedAlias,
+                                  model: "",
+                                  baseUrl: "",
+                                  thinkingEffort: "medium",
+                                  temperature: "",
+                                  maxTurns: "",
+                                  systemPrompt: "",
+                                },
+                              ]);
+                              setAgentAddError(null);
+                            }}
+                          >
+                            + {ad}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {agentAddError && (
+                      <div className="border border-[#e2b0b3] bg-[#fdeeee] px-2.5 py-1 text-[11px] text-[#a4262c]">
+                        {agentAddError}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="space-y-2">
                 {agents.map((ag, idx) => {
@@ -1066,6 +1522,9 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
                           <option value="claude-code">claude-code</option>
                           <option value="gemini-cli">gemini-cli</option>
                           <option value="codex-cli">codex-cli</option>
+                          <option value="antigravity-cli">antigravity-cli</option>
+                          <option value="copilot-cli">copilot-cli</option>
+                          <option value="openai-compatible">openai-compatible</option>
                         </select>
                         <select
                           value={ag.imageAlias}
@@ -1076,6 +1535,12 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
                           {(ctx?.imageAliases ?? ["default"]).map((al) => (
                             <option key={al} value={al}>{al}</option>
                           ))}
+                          {ag.imageAlias &&
+                            !(ctx?.imageAliases ?? ["default"]).includes(ag.imageAlias) && (
+                              <option value={ag.imageAlias}>
+                                {ag.imageAlias} (not in daemon.yaml)
+                              </option>
+                            )}
                         </select>
                         <input
                           type="text"
@@ -1117,6 +1582,43 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
                           className="font-mono-tech border border-[#9fb0c2] px-2 py-1"
                         />
                       </div>
+                      {(ag.adapter === "openai-compatible" || ag.adapter === "codex-cli") && (
+                        <label className="flex flex-wrap items-center gap-2 text-[11px] text-[#4e5e70]">
+                          <span className="font-medium text-[#17212b]">Base URL (optional)</span>
+                          <input
+                            type="url"
+                            value={ag.baseUrl}
+                            onChange={(e) => update({ baseUrl: e.target.value })}
+                            placeholder={
+                              ag.adapter === "openai-compatible"
+                                ? "https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1"
+                                : "https://api.openai.com/v1"
+                            }
+                            className="font-mono-tech flex-1 min-w-[260px] border border-[#9fb0c2] bg-white px-2 py-1 text-xs"
+                          />
+                        </label>
+                      )}
+                      <AgentAuthBanner
+                        adapter={ag.adapter}
+                        profileName={ag.name}
+                        authMode={authMode}
+                        workspaceSlug={slug}
+                        workspaceId={existingWorkspaceId}
+                        sessions={sessions}
+                        compact
+                        onOpenVaultModal={
+                          existingWorkspaceId
+                            ? (spec) =>
+                                setTokenModal({
+                                  mcpName: spec.primaryVaultKey,
+                                  scope: existingWorkspaceId,
+                                  scopeLabel: `workspace: ${slug || existingWorkspaceId}`,
+                                  helperNote: spec.pasteHint,
+                                  cliCommand: spec.loginCommand,
+                                })
+                            : undefined
+                        }
+                      />
                     </div>
                   );
                 })}
@@ -1496,7 +1998,7 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
                       </label>
                     </div>
                     {r.source.startsWith("webhook:") && (
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         <span className="text-[11px] text-[#4e5e70]">Prompt Template (with live sample preview)</span>
                         <textarea
                           rows={2}
@@ -1509,6 +2011,47 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
                             Preview: {renderSampleTemplate(r.promptTemplate)}
                           </div>
                         )}
+                        {(r.source === "webhook:github" || r.source === "webhook:gitlab") && (() => {
+                          const isGh = r.source === "webhook:github";
+                          const label = extractRuleLabel(r.matchText, "agent-ready");
+                          const tplText = isGh ? buildGithubIssueTemplate(label) : buildGitlabIssueTemplate(label);
+                          const copyKey = `wiz-tpl-${idx}`;
+                          return (
+                            <details className="border border-[#d0d9e2] bg-[#f6f8fa] px-3 py-2">
+                              <summary className="flex flex-wrap items-center justify-between gap-2 cursor-pointer text-[11px] font-medium text-[#17212b]">
+                                <span>
+                                  {isGh
+                                    ? "GitHub Issue Template (.github/ISSUE_TEMPLATE/ldca-task.yml)"
+                                    : "GitLab Issue Template (.gitlab/issue_templates/ldca-task.md)"}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn px-2 py-0.5 text-[11px]"
+                                  onClick={async (e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    const ok = await copyToClipboard(tplText);
+                                    if (ok) {
+                                      setCopiedTplKey(copyKey);
+                                      window.setTimeout(() => setCopiedTplKey(null), 1800);
+                                    } else {
+                                      setErrorMsg("Clipboard unavailable; expand and copy the template manually.");
+                                    }
+                                  }}
+                                >
+                                  {copiedTplKey === copyKey ? <Check size={11} /> : <Copy size={11} />}{" "}
+                                  {copiedTplKey === copyKey ? "Copied!" : "Copy to Clipboard"}
+                                </button>
+                              </summary>
+                              <pre className="font-mono-tech mt-2 mb-0 max-h-52 overflow-auto border border-[#d0d9e2] bg-[#17212b] p-3 text-[11px] leading-relaxed text-[#e6edf3]">
+                                {tplText}
+                              </pre>
+                              <div className="mt-1.5 text-[10.5px] text-[#4e5e70]">
+                                After attaching, open <strong>Start / Hooks → GitHub / GitLab Webhooks</strong> to write this file straight into the repo, set the vault secret, and send a signed test ping.
+                              </div>
+                            </details>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
@@ -1543,20 +2086,59 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
               </button>
             </div>
 
+            {(!inputDir.trim() ||
+              (useCustomOutput && !outputDir.trim()) ||
+              (useCustomWorkOutput && !workOutputDir.trim())) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border border-[#e4c992] bg-[#fdf5e4] px-3 py-2 text-[#8f5300]">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>
+                    Cannot write config &amp; attach yet — missing{" "}
+                    <strong>
+                      {[
+                        !inputDir.trim() ? "project folder" : null,
+                        useCustomWorkOutput && !workOutputDir.trim() ? "work output folder" : null,
+                        useCustomOutput && !outputDir.trim() ? "logs & artifacts folder" : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" and ")}
+                    </strong>
+                    .
+                  </span>
+                </div>
+                <button type="button" className="btn btn-warn px-2.5 py-1 text-xs" onClick={() => setStep(0)}>
+                  Go to Step 1: Folders &amp; Identity
+                </button>
+              </div>
+            )}
+
             {validation && (
               <>
                 {validation.ok ? (
                   <div className="flex items-center gap-2 border border-[#b4dccb] bg-[#e8f5ef] px-3 py-2 text-[#166b4f]">
-                    <Check size={14} /> Valid against strict WorkspaceConfigSchema and daemon ceilings/grants.
+                    <Check size={14} />{" "}
+                    {inputDir.trim() &&
+                    (!useCustomOutput || outputDir.trim()) &&
+                    (!useCustomWorkOutput || workOutputDir.trim())
+                      ? "Valid against strict WorkspaceConfigSchema and daemon ceilings/grants."
+                      : "Config syntax is valid, but complete the folder selections on Step 1 before attaching."}
                   </div>
                 ) : (
-                  <div className="border border-[#e2b0b3] bg-[#fdeeee] px-3 py-2 text-[#a4262c] space-y-1">
-                    <div className="font-semibold">Validation errors ({validation.errors.length}):</div>
-                    <ul className="m-0 list-disc pl-5 font-mono-tech text-[11px]">
-                      {validation.errors.map((e) => (
-                        <li key={e}>{e}</li>
-                      ))}
-                    </ul>
+                  <div className="space-y-2.5">
+                    <div className="border border-[#e2b0b3] bg-[#fdeeee] px-3 py-2 text-[#a4262c] space-y-1">
+                      <div className="font-semibold">Validation errors ({validation.errors.length}):</div>
+                      <ul className="m-0 list-disc pl-5 font-mono-tech text-[11px]">
+                        {validation.errors.map((e) => (
+                          <li key={e}>{e}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <DiagnosticCards
+                      compact
+                      items={diagnoseLdcaIssue(validation.errors.join("\n"), {
+                        workspaceSlug: slug || undefined,
+                      })}
+                    />
                   </div>
                 )}
 
@@ -1597,35 +2179,96 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
           <button
             type="button"
             className="btn btn-primary"
-            disabled={step === 0 && (!inputDir.trim() || !outputDir.trim() || (inspection?.overlapErrors.length ?? 0) > 0)}
+            disabled={
+              step === 0 &&
+              (!inputDir.trim() ||
+                (useCustomOutput && !outputDir.trim()) ||
+                (useCustomWorkOutput && !workOutputDir.trim()) ||
+                (inspection?.overlapErrors.length ?? 0) > 0)
+            }
             onClick={() => setStep(step + 1)}
           >
             Next: {STEPS[step + 1]} <ArrowRight size={13} />
           </button>
         ) : (
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={busy || !validation?.ok || !inputDir.trim() || !outputDir.trim()}
-            onClick={() => void handleApply()}
-          >
-            <Check size={13} />
-            {busy ? "Writing & Attaching..." : "Write Config & Attach"}
-          </button>
+          <div className="flex items-center gap-3">
+            {!busy &&
+              (!inputDir.trim() ||
+                (useCustomOutput && !outputDir.trim()) ||
+                (useCustomWorkOutput && !workOutputDir.trim())) && (
+                <span className="text-[11px] text-[#8f5300]">
+                  Select{" "}
+                  {[
+                    !inputDir.trim() ? "project" : null,
+                    useCustomWorkOutput && !workOutputDir.trim() ? "work output" : null,
+                    useCustomOutput && !outputDir.trim() ? "logs & artifacts" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" & ")}{" "}
+                  folder in Step 1
+                </span>
+              )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={
+                busy ||
+                !validation?.ok ||
+                !inputDir.trim() ||
+                (useCustomOutput && !outputDir.trim()) ||
+                (useCustomWorkOutput && !workOutputDir.trim())
+              }
+              title={
+                !inputDir.trim() ||
+                (useCustomOutput && !outputDir.trim()) ||
+                (useCustomWorkOutput && !workOutputDir.trim())
+                  ? "Complete folder selections on Step 1 first"
+                  : !validation?.ok
+                    ? "Fix validation errors above first"
+                    : undefined
+              }
+              onClick={() => void handleApply()}
+            >
+              <Check size={13} />
+              {busy ? "Writing & Attaching..." : "Write Config & Attach"}
+            </button>
+          </div>
         )}
       </div>
 
       {pickerTarget && (
         <FolderPickerModal
-          title={pickerTarget === "input" ? "Select Input Folder (repo or inbox)" : "Select Output Folder"}
-          initialPath={pickerTarget === "input" ? inputDir : outputDir}
+          title={
+            pickerTarget === "input"
+              ? "Select Project Folder (repo or inbox)"
+              : pickerTarget === "workOutput"
+                ? "Select Work Output Folder (code & deliverables)"
+                : "Select Logs & Artifacts Folder"
+          }
+          initialPath={
+            pickerTarget === "input"
+              ? inputDir
+              : pickerTarget === "workOutput"
+                ? workOutputDir || inputDir
+                : outputDir
+          }
           onSelect={(chosen) => {
             if (pickerTarget === "input") {
               setInputDir(chosen);
               void inspect(chosen, undefined, true);
+            } else if (pickerTarget === "workOutput") {
+              setWorkOutputDir(chosen);
+              setUseCustomWorkOutput(true);
+              void inspect(inputDir, useCustomOutput ? outputDir : undefined, false, chosen);
             } else {
               setOutputDir(chosen);
-              void inspect(inputDir, chosen, false);
+              setUseCustomOutput(true);
+              void inspect(
+                inputDir,
+                chosen,
+                false,
+                useCustomWorkOutput ? workOutputDir.trim() || null : null
+              );
             }
             setPickerTarget(null);
           }}
@@ -1638,6 +2281,8 @@ export function WizardView({ editWorkspace, onFinished, onCancel }: WizardViewPr
           mcpName={tokenModal.mcpName}
           scope={tokenModal.scope}
           scopeLabel={tokenModal.scopeLabel}
+          helperNote={tokenModal.helperNote}
+          cliCommand={tokenModal.cliCommand}
           onSaved={async (summary) => {
             setTokenModal(null);
             setStatusMsg(summary);

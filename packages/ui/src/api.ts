@@ -1,3 +1,5 @@
+import type { AgentActivityFeed } from "./agent-activity.js";
+
 export interface SessionInfo {
   csrfToken: string;
   ldcaHome: string;
@@ -41,13 +43,14 @@ export interface WorkspaceSummary {
   slug: string;
   inputDir: string;
   outputDir: string;
+  workOutputDir?: string | null;
   configPath: string;
   activeConfigHash: string | null;
   status: "active" | "paused" | "pending_trust" | "unavailable" | "config_error" | "detaching";
   statusDetail: string | null;
   maxConcurrent: number;
   weight: number;
-  counts?: { queued: number; running: number; awaitingReview: number; total: number };
+  counts?: { queued: number; running: number; waitingForResponse?: number; awaitingReview: number; total: number };
 }
 
 export interface TrustDiffResponse {
@@ -60,6 +63,35 @@ export interface TrustDiffResponse {
   error: string | null;
 }
 
+export interface TaskQuestionView {
+  id: string;
+  workspaceId: string;
+  taskId: string;
+  attempt: number;
+  question: string;
+  options: string[];
+  context: string | null;
+  status: "open" | "answered" | "cancelled";
+  channel: "local" | "github" | "gitlab";
+  mention: string | null;
+  externalRef: {
+    provider: "github" | "gitlab";
+    repoOrProject: string;
+    issueNumber: number;
+    creatorLogin?: string;
+    issueUrl?: string;
+    commentId?: string;
+    commentUrl?: string;
+  } | null;
+  deliveryStatus: "none" | "sent" | "failed";
+  deliveryError: string | null;
+  answer: string | null;
+  answeredBy: string | null;
+  answerSource: "ui" | "api" | "github" | "gitlab" | null;
+  createdAt: string;
+  answeredAt: string | null;
+}
+
 export interface TaskSummary {
   id: string;
   workspaceId?: string;
@@ -67,6 +99,7 @@ export interface TaskSummary {
   state: string;
   priority?: number;
   updatedAt: string;
+  openQuestion?: TaskQuestionView;
   envelope?: {
     title?: string;
     agent?: string;
@@ -181,6 +214,7 @@ export interface WizardContext {
 
 export interface InspectFolderResult {
   inputDir: string;
+  defaultRunsDir?: string;
   suggestedSlug: string;
   suggestedOutputDir: string;
   isGitRepo: boolean;
@@ -233,12 +267,15 @@ export interface LaunchContext {
   inboxDir: string;
   defaults: WizardContext["defaults"];
   agents: string[];
+  agentProfiles?: Record<string, { adapter: string; enabled: boolean; baseUrl?: string }>;
+  authSessions?: AuthSessionMeta[];
   allowedInboxAgents: string[] | null;
   builtInLabelPriorities: Record<string, number>;
   daemonLabelPriorities: Record<string, number>;
   workspaceLabelPriorities: Record<string, number>;
   hooks: Record<string, { source: string; verifier: string; maxBodyBytes: number }>;
   hookSecrets: Record<string, { present: boolean; expiresAt: string | null }>;
+  replyTokens?: Record<string, { present: boolean; expiresAt: string | null }>;
   rules: Array<{
     id: string;
     enabled: boolean;
@@ -264,6 +301,7 @@ export interface RunDetailResponse {
       createdAt?: string;
       approvalRequired?: boolean;
       trigger?: { source?: string; ruleId?: string };
+      metadata?: Record<string, unknown>;
     };
   };
   workspace: {
@@ -279,6 +317,7 @@ export interface RunDetailResponse {
     message: string;
     data?: Record<string, unknown>;
   }>;
+  questions?: TaskQuestionView[];
   dbArtifacts: Array<{
     filename: string;
     bytes: number;
@@ -289,9 +328,40 @@ export interface RunDetailResponse {
   bundle: {
     dir: string;
     logsText: string | null;
+    logsTotalBytes?: number;
+    logsTruncated?: boolean;
+    agentResult?: {
+      text: string;
+      isError: boolean;
+      model: string | null;
+      numTurns: number | null;
+      durationMs: number | null;
+      totalCostUsd: number | null;
+      stopReason: string | null;
+      untrackedFiles: string[];
+    } | null;
+    liveActivity?: AgentActivityFeed | null;
     manifest: Record<string, unknown> | null;
     summaryText: string | null;
     artifacts: string[];
+    uncommittedManifest?: {
+      version: number;
+      exportedPrefix: string;
+      patchFile: string | null;
+      containerBranch?: string | null;
+      files: Array<{
+        path: string;
+        status: string;
+        bytes: number;
+        sha256: string;
+        exportedAs: string;
+      }>;
+      skipped: Array<{
+        path: string;
+        status: string;
+        reason: string;
+      }>;
+    } | null;
     screenshots: string[];
     htmlPreviewFile: string | null;
   } | null;
@@ -301,6 +371,10 @@ export interface RunDetailResponse {
     commitSha: string | null;
     stat: string;
     diff: string;
+    gitMode?: "worktree" | "isolated-ref";
+    branchName?: string | null;
+    worktreeDir?: string | null;
+    patchApplied?: boolean;
   };
 }
 
@@ -319,6 +393,7 @@ export interface DaemonSettingsResponse {
     };
     runtime: {
       preferred: "podman" | "docker";
+      gitMode: "worktree" | "isolated-ref";
       images: Record<string, string>;
       network: string;
     };
@@ -354,6 +429,74 @@ export interface DaemonSettingsResponse {
   parseError: string | null;
 }
 
+export interface MemoryEntryView {
+  id: string;
+  scope: string;
+  kind: "decision" | "gotcha" | "fact" | "command";
+  title: string;
+  normalizedTitle: string;
+  body: string;
+  bodyBytes: number;
+  tags: string[];
+  importance: number;
+  status: "active" | "pending" | "superseded" | "archived";
+  trust: "agent" | "operator";
+  contentHash: string;
+  supersedesId: string | null;
+  source: {
+    workspaceId?: string;
+    taskId?: string;
+    agent?: string;
+    trigger?: string;
+  };
+  createdAt: string;
+  updatedAt: string;
+  updatedMs: number;
+  useCount: number;
+}
+
+export interface MemoryMetricsView {
+  total: number;
+  byStatus: Record<"active" | "pending" | "superseded" | "archived", number>;
+  byKind: Record<"decision" | "gotcha" | "fact" | "command", number>;
+  byTrust: Record<"agent" | "operator", number>;
+  totalBytes: number;
+  activeBytes: number;
+  avgBodyBytes: number;
+  totalUseCount: number;
+  capacityUsed: number;
+  capacityMax: number;
+  capacityPct: number;
+  topUsed: Array<{
+    id: string;
+    title: string;
+    kind: "decision" | "gotcha" | "fact" | "command";
+    useCount: number;
+    bytes: number;
+  }>;
+  latestUpdatedAt: string | null;
+}
+
+export interface MemoriesResponse {
+  scope: string;
+  scopeLabel: string;
+  source: "daemon" | "offline";
+  config: {
+    enabled: boolean;
+    provider: string;
+    allowShared: boolean;
+    trustedTriggers: string[];
+    limits: {
+      maxEntriesPerScope: number;
+      maxWritesPerTask: number;
+      maxBodyBytes: number;
+      indexLimit: number;
+    };
+  };
+  metrics: MemoryMetricsView;
+  entries: MemoryEntryView[];
+}
+
 export const api = {
   getDaemon: () => apiFetch<{ daemon: DaemonInfo; runtimeProbe: RuntimeProbeInfo }>("/api/daemon"),
   startDaemon: () => apiFetch<{ started: boolean; status: DaemonInfo; error?: string }>("/api/daemon/start", { method: "POST" }),
@@ -378,7 +521,7 @@ export const api = {
   listDirs: (dirPath?: string) =>
     apiFetch<ListDirsResult>(`/api/system/list-dirs${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ""}`),
   getWizardContext: () => apiFetch<WizardContext>("/api/wizard/context"),
-  inspectFolder: (body: { inputDir: string; outputDir?: string; excludeWorkspaceId?: string }) =>
+  inspectFolder: (body: { inputDir: string; outputDir?: string; workOutputDir?: string | null; excludeWorkspaceId?: string }) =>
     apiFetch<InspectFolderResult>("/api/wizard/inspect-folder", { method: "POST", body: JSON.stringify(body) }),
   checkResourcePath: (body: { inputDir: string; relPath: string }) =>
     apiFetch<{ ok: boolean; resolved?: string; isFile?: boolean; isDirectory?: boolean; error?: string }>(
@@ -387,7 +530,8 @@ export const api = {
     ),
   validateWizard: (body: {
     inputDir: string;
-    outputDir: string;
+    outputDir?: string;
+    workOutputDir?: string | null;
     maxConcurrent: number;
     format: "yaml" | "json";
     config: unknown;
@@ -395,7 +539,8 @@ export const api = {
   }) => apiFetch<ValidateWizardResult>("/api/wizard/validate", { method: "POST", body: JSON.stringify(body) }),
   applyWizard: (body: {
     inputDir: string;
-    outputDir: string;
+    outputDir?: string;
+    workOutputDir?: string | null;
     slug: string;
     maxConcurrent: number;
     format: "yaml" | "json";
@@ -449,6 +594,7 @@ export const api = {
       cooldownMs: number;
       defaultAgent: string;
       approvalRequired: boolean;
+      githubActions?: Array<"labeled" | "opened" | "edited">;
     }
   ) =>
     apiFetch<{ ok: boolean; hookId: string; ruleId: string; hooks: LaunchContext["hooks"] }>(
@@ -458,6 +604,11 @@ export const api = {
   saveHookSecret: (workspaceId: string, body: { hookId: string; secret: string }) =>
     apiFetch<{ ok: boolean; hookId: string; version: number; expiresAt: string | null }>(
       `/api/workspaces/${encodeURIComponent(workspaceId)}/hook-secret`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  revealHookSecret: (workspaceId: string, body: { hookId: string }) =>
+    apiFetch<{ ok: boolean; hookId: string; secret: string; expiresAt: string | null }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/hook-secret/reveal`,
       { method: "POST", body: JSON.stringify(body) }
     ),
   testHook: (workspaceId: string, body: { hookId: string; label: string }) =>
@@ -472,9 +623,28 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  writeIssueTemplate: (workspaceId: string, body: { provider?: "github" | "gitlab"; content: string; filename?: string }) =>
+    apiFetch<{ ok: boolean; path: string; relativePath: string }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/write-issue-template`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
   getRunDetail: (taskId: string, workspaceId?: string) =>
     apiFetch<RunDetailResponse>(
       `/api/runs/${encodeURIComponent(taskId)}${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`
+    ),
+  saveReplyToken: (workspaceId: string, body: { provider: "github" | "gitlab"; token: string }) =>
+    apiFetch<{ ok: boolean; provider: string; version: number; expiresAt: string | null }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/reply-token`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  answerRun: (
+    taskId: string,
+    workspaceId: string | undefined,
+    body: { answer: string; questionId?: string; answeredBy?: string }
+  ) =>
+    apiFetch<{ ok: boolean; question: TaskQuestionView; task: TaskSummary }>(
+      `/api/runs/${encodeURIComponent(taskId)}/answer${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`,
+      { method: "POST", body: JSON.stringify(body) }
     ),
   approveRun: (taskId: string, workspaceId?: string) =>
     apiFetch<{ task: TaskSummary }>(
@@ -486,10 +656,64 @@ export const api = {
       `/api/runs/${encodeURIComponent(taskId)}/cancel${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`,
       { method: "POST" }
     ),
+  restartRun: (
+    taskId: string,
+    workspaceId: string | undefined,
+    body: {
+      agent?: string;
+      priority?: number;
+      approvalRequired?: boolean;
+      useLatestConfig?: boolean;
+    } = {}
+  ) =>
+    apiFetch<{
+      accepted: boolean;
+      restartedFromTaskId: string;
+      daemonRunning?: boolean;
+      task: TaskSummary;
+    }>(
+      `/api/runs/${encodeURIComponent(taskId)}/restart${workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : ""}`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
   getDaemonSettings: () => apiFetch<DaemonSettingsResponse>("/api/settings/daemon"),
   saveDaemonSettings: (body: { config?: unknown; rawYaml?: string }) =>
     apiFetch<{ ok: boolean; configPath: string; config: DaemonSettingsResponse["config"]; yaml: string; reloadedDaemon: boolean }>(
       "/api/settings/daemon",
       { method: "POST", body: JSON.stringify(body) }
+    ),
+  getMemories: (params: { scope: string; status?: string; kind?: string; q?: string }) => {
+    const qs = new URLSearchParams({ scope: params.scope });
+    if (params.status) qs.set("status", params.status);
+    if (params.kind) qs.set("kind", params.kind);
+    if (params.q) qs.set("q", params.q);
+    return apiFetch<MemoriesResponse>(`/api/memories?${qs.toString()}`);
+  },
+  createMemory: (body: {
+    scope: string;
+    kind: "decision" | "gotcha" | "fact" | "command";
+    title: string;
+    body: string;
+    tags?: string[];
+    importance?: number;
+  }) => apiFetch<{ entry: MemoryEntryView; deduplicated: boolean }>("/api/memories", { method: "POST", body: JSON.stringify(body) }),
+  promoteMemory: (memId: string, scope: string) =>
+    apiFetch<{ entry: MemoryEntryView }>(`/api/memories/${encodeURIComponent(memId)}/promote`, {
+      method: "POST",
+      body: JSON.stringify({ scope }),
+    }),
+  archiveMemory: (memId: string, scope: string) =>
+    apiFetch<{ entry: MemoryEntryView }>(`/api/memories/${encodeURIComponent(memId)}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ scope }),
+    }),
+  shareMemory: (memId: string, scope: string) =>
+    apiFetch<{ entry: MemoryEntryView; deduplicated: boolean }>(`/api/memories/${encodeURIComponent(memId)}/share`, {
+      method: "POST",
+      body: JSON.stringify({ scope }),
+    }),
+  deleteMemory: (memId: string, scope: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/memories/${encodeURIComponent(memId)}?scope=${encodeURIComponent(scope)}`,
+      { method: "DELETE" }
     ),
 };

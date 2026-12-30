@@ -1,4 +1,11 @@
 import { z } from "zod";
+import {
+  DaemonMemoryConfigSchema,
+  WorkspaceMemoryConfigSchema,
+  type ResolvedMemoryConfig,
+} from "./memory.js";
+export * from "./memory.js";
+export * from "./questions.js";
 
 /**
  * Canonical task lifecycle states shared across local SQLite, CLI,
@@ -11,6 +18,7 @@ export const TASK_STATES = [
   "provisioning",
   "running",
   "verifying",
+  "waiting_for_response",
   "awaiting_review",
   "completed",
   "failed",
@@ -26,7 +34,20 @@ export const AGENT_IDS = [
   "claude-code",
   "gemini-cli",
   "codex-cli",
+  "antigravity-cli",
+  "copilot-cli",
+  "openai-compatible",
 ] as const;
+
+export const ALLOWED_CREDENTIAL_ENV_KEYS = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "LDCA_CODEX_AUTH_JSON",
+  "LDCA_GEMINI_OAUTH_JSON",
+  "LDCA_GEMINI_ACCOUNTS_JSON",
+  "COPILOT_GITHUB_TOKEN",
+  "GEMINI_API_KEY",
+] as const;
+export type AllowedCredentialEnvKey = (typeof ALLOWED_CREDENTIAL_ENV_KEYS)[number];
 
 export const AgentIdSchema = z.enum(AGENT_IDS);
 export type AgentId = z.infer<typeof AgentIdSchema>;
@@ -109,6 +130,8 @@ export const AgentProfileSchema = z.object({
   adapter: AgentIdSchema.optional(),
   enabled: z.boolean().default(true),
   model: z.string().min(1).optional(),
+  /** Optional custom API base URL (e.g. OpenRouter, vLLM, Ollama, LM Studio) for openai-compatible or codex-cli gateway-proxy. */
+  baseUrl: z.string().url().optional(),
   thinkingEffort: ThinkingEffortSchema.optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().positive().optional(),
@@ -128,6 +151,7 @@ export interface ResolvedAgentProfile {
   adapter: AgentId;
   enabled: boolean;
   model?: string;
+  baseUrl?: string;
   thinkingEffort?: ThinkingEffort;
   temperature?: number;
   maxTokens?: number;
@@ -292,6 +316,71 @@ export const TaskEnvelopeSchema = z.object({
 });
 export type TaskEnvelope = z.infer<typeof TaskEnvelopeSchema>;
 
+/** Optional overrides accepted by POST /tasks/:id/restart (control API & UI BFF). */
+export const TaskRestartRequestSchema = z
+  .object({
+    agent: z.string().min(1).optional(),
+    priority: PrioritySchema.optional(),
+    approvalRequired: z.boolean().optional(),
+    verify: VerifyConfigSchema.optional(),
+    title: z.string().min(1).optional(),
+    prompt: z.string().min(1).optional(),
+    idempotencyKey: z.string().min(1).optional(),
+    useLatestConfig: z.boolean().default(true),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+export type TaskRestartRequest = z.infer<typeof TaskRestartRequestSchema>;
+
+/** Builds a fresh immutable TaskEnvelope that re-runs a prior task with optional overrides. */
+export function buildRestartTaskEnvelope(params: {
+  source: StoredTaskRecord;
+  overrides: TaskRestartRequest;
+  newTaskId: string;
+  nowMs: number;
+  resolvedDefaults?: Pick<FactoryDefaults, "authMode" | "sandbox">;
+}): TaskEnvelope {
+  const { source, overrides, newTaskId, nowMs, resolvedDefaults } = params;
+  const srcEnv = source.envelope;
+  const srcMeta =
+    srcEnv.metadata && typeof srcEnv.metadata === "object" && !Array.isArray(srcEnv.metadata)
+      ? srcEnv.metadata
+      : {};
+  const restartRootTaskId =
+    typeof srcMeta.restartRootTaskId === "string" && srcMeta.restartRootTaskId
+      ? srcMeta.restartRootTaskId
+      : source.id;
+  const originalTrigger =
+    srcMeta.originalTrigger && typeof srcMeta.originalTrigger === "object"
+      ? srcMeta.originalTrigger
+      : srcEnv.trigger;
+  const useLatest = overrides.useLatestConfig !== false;
+  return TaskEnvelopeSchema.parse({
+    id: newTaskId,
+    idempotencyKey: overrides.idempotencyKey?.trim() || `restart:${newTaskId}`,
+    title: overrides.title?.trim() || srcEnv.title,
+    prompt: overrides.prompt?.trim() || srcEnv.prompt,
+    trigger: { source: "api:restart", ruleId: srcEnv.trigger.ruleId },
+    agent: overrides.agent?.trim() || srcEnv.agent,
+    authMode: useLatest && resolvedDefaults ? resolvedDefaults.authMode : srcEnv.authMode,
+    sandbox: useLatest && resolvedDefaults ? resolvedDefaults.sandbox : srcEnv.sandbox,
+    verify: overrides.verify ?? srcEnv.verify,
+    approvalRequired:
+      overrides.approvalRequired !== undefined
+        ? overrides.approvalRequired
+        : srcEnv.approvalRequired,
+    priority: overrides.priority !== undefined ? overrides.priority : source.priority ?? srcEnv.priority,
+    createdAt: new Date(nowMs).toISOString(),
+    metadata: {
+      ...srcMeta,
+      ...(overrides.metadata ?? {}),
+      restartedFromTaskId: source.id,
+      restartRootTaskId,
+      originalTrigger,
+    },
+  });
+}
+
 export const AgentEventSchema = z.object({
   ts: z.string().datetime(),
   taskId: z.string().min(1),
@@ -307,6 +396,8 @@ export const AgentEventSchema = z.object({
     "mcp_call",
     "verify_pass",
     "verify_fail",
+    "question_asked",
+    "question_answered",
     "error",
     "exit",
   ]),
@@ -316,9 +407,10 @@ export const AgentEventSchema = z.object({
 export type AgentEvent = z.infer<typeof AgentEventSchema>;
 
 export const ArtifactUploadSchema = z.object({
-  filename: z.string().min(1).max(160),
+  filename: z.string().min(1).max(240),
   contentBase64: z.string().min(1),
   contentType: z.string().default("application/octet-stream"),
+  preservePath: z.boolean().optional(),
 });
 export type ArtifactUpload = z.infer<typeof ArtifactUploadSchema>;
 
@@ -467,6 +559,7 @@ export interface ResolvedFactoryConfig {
   skills: ResolvedResource[];
   mcps: McpServerConfig[];
   rules: TriggerRule[];
+  memory?: ResolvedMemoryConfig;
 }
 
 /** Agnostic adapter seams (local today, Cloudflare Dynamic Workers / Sandboxes later). */
@@ -490,6 +583,8 @@ export interface ContainerRunSpec {
   taskToken: string;
   hostProbe: HostProbe;
   env?: Record<string, string>;
+  onStdoutChunk?: (chunk: string) => void;
+  onStderrChunk?: (chunk: string) => void;
 }
 
 export interface ContainerRunResult {
@@ -527,6 +622,41 @@ export interface TriggerEvaluation {
   envelope?: TaskEnvelope;
 }
 
+const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const SAFE_REL_SEG_RE = /^[a-zA-Z0-9._+@()[\] -]+$/;
+
+/**
+ * Validates and normalizes a relative POSIX artifact path (e.g. "uncommitted/docs/PROJECT_SUMMARY.md").
+ * Rejects traversal, absolute paths, drive letters, control chars, ADS/wildcards, and reserved names.
+ */
+export function sanitizeArtifactRelPath(raw: string): string {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 240) {
+    throw new Error(`Invalid artifact relative path: ${raw}`);
+  }
+  if (/[\0-\x1f\x7f]/.test(raw)) {
+    throw new Error(`Invalid control character in artifact path: ${raw}`);
+  }
+  const normalized = raw.replaceAll("\\", "/");
+  if (normalized.startsWith("/") || normalized.endsWith("/") || /^[a-zA-Z]:/.test(normalized)) {
+    throw new Error(`Artifact path must be relative: ${raw}`);
+  }
+  const parts = normalized.split("/");
+  if (parts.length > 10) {
+    throw new Error(`Artifact path depth exceeds limit: ${raw}`);
+  }
+  const cleanParts: string[] = [];
+  for (const part of parts) {
+    if (!part || part === "." || part === "..") {
+      throw new Error(`Invalid segment in artifact path: ${raw}`);
+    }
+    if (!SAFE_REL_SEG_RE.test(part) || /[. ]$/.test(part) || RESERVED_WIN_NAMES.test(part)) {
+      throw new Error(`Unsafe segment in artifact path: ${raw}`);
+    }
+    cleanParts.push(part);
+  }
+  return cleanParts.join("/");
+}
+
 /** Check allowed filename to prevent path traversal when staging artifacts. */
 export function sanitizeArtifactFilename(raw: string): string {
   const base = raw.replaceAll("\\", "/").split("/").pop() ?? "";
@@ -557,7 +687,10 @@ export interface WorkspaceRecord {
   slug: string;
   inputDir: string;
   inputKey: string;
+  /** Run logs, manifest, patch.diff, bundles, screenshots (defaults to ~/.ldca/runs). */
   outputDir: string;
+  /** Optional custom destination for the actual requested work (git worktree checkouts & deliverable files). */
+  workOutputDir?: string | null;
   configPath: string;
   activeConfigHash: string | null;
   approvedCapsJson: string;
@@ -770,6 +903,9 @@ export const DaemonGrantsSchema = z
   .strict();
 export type DaemonGrants = z.infer<typeof DaemonGrantsSchema>;
 
+export const GitModeSchema = z.enum(["worktree", "isolated-ref"]);
+export type GitMode = z.infer<typeof GitModeSchema>;
+
 export const DaemonConfigSchema = z
   .object({
     version: z.literal(1).default(1),
@@ -786,6 +922,7 @@ export const DaemonConfigSchema = z
     runtime: z
       .object({
         preferred: z.enum(["podman", "docker"]).default("podman"),
+        gitMode: GitModeSchema.default("worktree"),
         images: z
           .record(z.string().min(1), z.string().min(1))
           .default({ default: "localhost/ldca-base:local" }),
@@ -809,6 +946,7 @@ export const DaemonConfigSchema = z
     labelPriorities: LabelPrioritiesSchema.default({}),
     guardrails: z.array(ResourceRefSchema).default([]),
     mcps: z.array(McpEntrySchema).default([]),
+    memory: DaemonMemoryConfigSchema.default({}),
   })
   .strict();
 export type DaemonConfig = z.infer<typeof DaemonConfigSchema>;
@@ -893,6 +1031,7 @@ export const WorkspaceAgentProfileSchema = z
     imageAlias: z.string().min(1).optional(),
     enabled: z.boolean().default(true),
     model: z.string().min(1).optional(),
+    baseUrl: z.string().url().optional(),
     thinkingEffort: ThinkingEffortSchema.optional(),
     temperature: z.number().min(0).max(2).optional(),
     maxTokens: z.number().int().positive().optional(),
@@ -939,6 +1078,7 @@ export const WorkspaceConfigSchema = z
     mcps: z.array(WorkspaceMcpEntrySchema).default([]),
     rules: z.array(TriggerRuleSchema).default([]),
     hooks: z.record(z.string().min(1), WorkspaceHookConfigSchema).default({}),
+    memory: WorkspaceMemoryConfigSchema.optional(),
   })
   .strict();
 export type WorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;
@@ -958,6 +1098,7 @@ export interface WorkspaceCapabilitySet {
   approvalBypassed: boolean;
   verifyDisabled: boolean;
   hooks: string[];
+  memoryScopes?: string[];
 }
 
 export interface ResolvedWorkspaceConfig {

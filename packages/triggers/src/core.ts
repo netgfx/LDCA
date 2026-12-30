@@ -38,6 +38,16 @@ export function getByPath(obj: Record<string, unknown>, dotPath: string): unknow
   }, obj);
 }
 
+function extractLabelText(item: unknown): string {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object") {
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.name === "string") return obj.name;
+    if (typeof obj.title === "string") return obj.title;
+  }
+  return String(item ?? "");
+}
+
 /** Declarative rule matcher — zero eval(). */
 export function matchesCriteria(
   payload: Record<string, unknown>,
@@ -53,8 +63,22 @@ export function matchesCriteria(
           reason: `field "${field}" value ${JSON.stringify(actual)} not in ${JSON.stringify(cond.in)}`,
         };
       }
+      if ("has" in cond && typeof cond.has === "string") {
+        const needle = cond.has.trim().toLowerCase();
+        const found = Array.isArray(actual)
+          ? actual.some((item) => extractLabelText(item).trim().toLowerCase() === needle)
+          : extractLabelText(actual).trim().toLowerCase() === needle;
+        if (!found) {
+          return {
+            ok: false,
+            reason: `field "${field}" does not include "${cond.has}"`,
+          };
+        }
+      }
       if ("contains" in cond && typeof cond.contains === "string") {
-        const hay = Array.isArray(actual) ? actual.join(" ") : String(actual ?? "");
+        const hay = Array.isArray(actual)
+          ? actual.map(extractLabelText).join(" ")
+          : extractLabelText(actual);
         if (!hay.toLowerCase().includes(cond.contains.toLowerCase())) {
           return {
             ok: false,
@@ -101,6 +125,11 @@ export function extractEventLabels(payload: Record<string, unknown>): string[] {
 
   if (Array.isArray(payload.labels)) payload.labels.forEach(add);
   if (payload.label !== undefined) add(payload.label);
+  const issue = payload.issue;
+  if (issue && typeof issue === "object" && !Array.isArray(issue)) {
+    const ghLabels = (issue as Record<string, unknown>).labels;
+    if (Array.isArray(ghLabels)) ghLabels.forEach(add);
+  }
   const objAttrs = payload.object_attributes;
   if (objAttrs && typeof objAttrs === "object" && !Array.isArray(objAttrs)) {
     const glLabels = (objAttrs as Record<string, unknown>).labels;
@@ -179,7 +208,7 @@ export function resolveAgentProfile(
   const parsed = AgentIdSchema.safeParse(agentNameOrId);
   if (!parsed.success) {
     throw new Error(
-      `Unknown agent "${agentNameOrId}". Define it under "agents:" or use one of: demo-builder, claude-code, gemini-cli, codex-cli`
+      `Unknown agent "${agentNameOrId}". Define it under "agents:" or use one of: demo-builder, claude-code, gemini-cli, codex-cli, antigravity-cli`
     );
   }
   return {
@@ -338,6 +367,54 @@ export function buildEnvelopeForRule(params: {
     daemonLabelPriorities
   );
 
+  // Capture GitHub/GitLab issue origin metadata so agent questions can reply & mention the creator.
+  let issueOrigin: Record<string, unknown> | undefined;
+  if (event.source === "webhook:github") {
+    const repoFull = getByPath(event.payload, "repository.full_name");
+    const issueNum = getByPath(event.payload, "issue.number");
+    if (typeof repoFull === "string" && typeof issueNum === "number" && Number.isInteger(issueNum) && issueNum > 0) {
+      const creatorLogin = getByPath(event.payload, "issue.user.login");
+      const issueUrl = getByPath(event.payload, "issue.html_url");
+      issueOrigin = {
+        provider: "github",
+        repoOrProject: repoFull,
+        issueNumber: issueNum,
+        ...(typeof creatorLogin === "string" && creatorLogin.trim() ? { creatorLogin: creatorLogin.trim() } : {}),
+        ...(typeof issueUrl === "string" && issueUrl.trim() ? { issueUrl: issueUrl.trim() } : {}),
+      };
+    }
+  } else if (event.source === "webhook:gitlab") {
+    const projectId = getByPath(event.payload, "project.id");
+    const pathNs = getByPath(event.payload, "project.path_with_namespace");
+    const issueIid = getByPath(event.payload, "object_attributes.iid");
+    const repoOrProject =
+      typeof pathNs === "string" && pathNs.trim()
+        ? pathNs.trim()
+        : typeof projectId === "number" || typeof projectId === "string"
+          ? String(projectId)
+          : "";
+    if (repoOrProject && typeof issueIid === "number" && Number.isInteger(issueIid) && issueIid > 0) {
+      const creatorLogin = getByPath(event.payload, "user.username");
+      const issueUrl = getByPath(event.payload, "object_attributes.url");
+      let gitlabBaseUrl: string | undefined;
+      if (typeof issueUrl === "string") {
+        try {
+          gitlabBaseUrl = new URL(issueUrl).origin;
+        } catch {
+          gitlabBaseUrl = undefined;
+        }
+      }
+      issueOrigin = {
+        provider: "gitlab",
+        repoOrProject,
+        issueNumber: issueIid,
+        ...(typeof creatorLogin === "string" && creatorLogin.trim() ? { creatorLogin: creatorLogin.trim() } : {}),
+        ...(typeof issueUrl === "string" && issueUrl.trim() ? { issueUrl: issueUrl.trim() } : {}),
+        ...(gitlabBaseUrl ? { gitlabBaseUrl } : {}),
+      };
+    }
+  }
+
   const idempotencyKey = rule.cooldownMs > 0 ? `${dedupeKey}:${nowMs}` : dedupeKey;
 
   return TaskEnvelopeSchema.parse({
@@ -353,7 +430,11 @@ export function buildEnvelopeForRule(params: {
     createdAt: new Date(nowMs).toISOString(),
     verify: mergedVerify ?? undefined,
     sandbox: mergedSandbox,
-    metadata: { eventId: event.id, ...(labels.length > 0 ? { labels } : {}) },
+    metadata: {
+      eventId: event.id,
+      ...(labels.length > 0 ? { labels } : {}),
+      ...(issueOrigin ? { issueOrigin } : {}),
+    },
   });
 }
 

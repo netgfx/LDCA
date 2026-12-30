@@ -83,7 +83,7 @@ export async function loadSafeDaemonConfig(ldcaHome: string): Promise<{
 
 export async function callControlApi(
   ldcaHome: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "DELETE",
   routePath: string,
   body?: unknown,
   timeoutMs = 5_000

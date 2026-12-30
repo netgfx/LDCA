@@ -6,6 +6,8 @@ interface VaultTokenModalProps {
   mcpName: string;
   scope: string;
   scopeLabel: string;
+  helperNote?: string;
+  cliCommand?: string;
   onSaved: (summary: string) => void;
   onClose: () => void;
 }
@@ -14,6 +16,8 @@ export function VaultTokenModal({
   mcpName,
   scope,
   scopeLabel,
+  helperNote,
+  cliCommand,
   onSaved,
   onClose,
 }: VaultTokenModalProps) {
@@ -74,12 +78,27 @@ export function VaultTokenModal({
 
           <div className="grid grid-cols-2 gap-2 border border-[#e4eaf0] bg-[#f6f8fa] px-3 py-2 font-mono-tech text-[11px]">
             <div>
-              <span className="text-[#4e5e70]">MCP:</span> <strong>{mcpName}</strong>
+              <span className="text-[#4e5e70]">Key:</span> <strong>{mcpName}</strong>
             </div>
             <div>
               <span className="text-[#4e5e70]">Scope:</span> <strong>{scopeLabel}</strong>
             </div>
           </div>
+
+          {helperNote && (
+            <p className="m-0 border border-[#d0d9e2] bg-[#f6f8fa] px-2.5 py-2 text-[11px] text-[#4e5e70]">
+              {helperNote}
+            </p>
+          )}
+
+          {cliCommand && (
+            <div className="space-y-0.5">
+              <div className="text-[10px] text-[#4e5e70]">CLI alternative:</div>
+              <code className="font-mono-tech block overflow-x-auto border border-[#d0d9e2] bg-[#17212b] px-2 py-1 text-[10px] text-[#e6edf3]">
+                {cliCommand}
+              </code>
+            </div>
+          )}
 
           <label className="block space-y-1">
             <span className="font-medium text-[#17212b]">Auth strategy</span>

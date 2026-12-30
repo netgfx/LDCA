@@ -47,6 +47,7 @@ test("U4 runs inspector serves sandboxed HTML with CSP, screenshots, read-only r
 
   await importRepoBundleResult({ repoDir, resultBundlePath: outBundle, taskId });
 
+  const configHash = "cfg_u4_hash1";
   const db = new FactoryDatabase(path.join(ldcaHome, "factory.sqlite"));
   await db.registry.upsertWorkspace({
     id: wsId,
@@ -55,7 +56,7 @@ test("U4 runs inspector serves sandboxed HTML with CSP, screenshots, read-only r
     inputKey: repoDir.toLowerCase(),
     outputDir: outDir,
     configPath: path.join(repoDir, "ldca.yaml"),
-    activeConfigHash: null,
+    activeConfigHash: configHash,
     approvedCapsJson: "{}",
     status: "active",
     statusDetail: null,
@@ -65,6 +66,32 @@ test("U4 runs inspector serves sandboxed HTML with CSP, screenshots, read-only r
   });
 
   const wsStore = db.forWorkspace(wsId);
+  await wsStore.saveConfigSnapshot(
+    configHash,
+    JSON.stringify({
+      configHash,
+      resolved: {
+        defaults: {
+          agent: "demo-builder",
+          authMode: "subscription",
+          priority: 5,
+          sandbox: {
+            runtime: "podman",
+            cpus: 1,
+            memoryMb: 512,
+            pidsLimit: 128,
+            timeoutSec: 180,
+            egressAllowlist: ["api.anthropic.com"],
+          },
+          verify: { kind: "none", requiredFile: "index.html", requiredTerms: [], visual: false },
+        },
+        agents: {
+          "demo-builder": { name: "demo-builder", adapter: "demo-builder", enabled: true },
+          "codex-cli": { name: "codex-cli", adapter: "codex-cli", enabled: true },
+        },
+      },
+    })
+  );
   const env = TaskEnvelopeSchema.parse({
     id: taskId,
     idempotencyKey: "idem_u4_1",
@@ -178,12 +205,252 @@ test("U4 runs inspector serves sandboxed HTML with CSP, screenshots, read-only r
     assert.equal(badCfg.status, 400);
 
     const goodCfg = await post("/api/settings/daemon", {
-      rawYaml: "version: 1\nconcurrency:\n  maxGlobal: 4\n  maxVisual: 2\n  maxMemoryMb: 8192\n",
+      rawYaml: "version: 1\nruntime:\n  preferred: podman\n  gitMode: isolated-ref\nconcurrency:\n  maxGlobal: 4\n  maxVisual: 2\n  maxMemoryMb: 8192\n",
     });
     assert.equal(goodCfg.status, 200);
     const savedPath = path.join(ldcaHome, "daemon.yaml");
     assert.equal(existsSync(savedPath), true);
     assert.match(readFileSync(savedPath, "utf8"), /maxGlobal: 4/);
+    assert.match(readFileSync(savedPath, "utf8"), /gitMode: isolated-ref/);
+    // 6. Large stream-json logs preserve head + tail and extract final result + untracked files
+    const bigMiddleLine = JSON.stringify({
+      type: "user",
+      message: { role: "user", content: [{ type: "tool_result", content: "x".repeat(300 * 1024) }] },
+    });
+    const bigLogs = [
+      "[bootstrap] Starting task in mode=claude-code",
+      bigMiddleLine,
+      JSON.stringify({
+        type: "result",
+        is_error: false,
+        num_turns: 12,
+        duration_ms: 45000,
+        total_cost_usd: 1.23,
+        stop_reason: "end_turn",
+        modelUsage: { "claude-opus-5-6": {} },
+        result: "Wrote docs/PROJECT_SUMMARY.md.",
+      }),
+      "?? docs/PROJECT_SUMMARY.md",
+      "[stderr]",
+      "Cloning into '/workspace/repo'...",
+      "=== VERIFIER CONTAINER (0ms, passed=true) ===",
+    ].join("\n");
+    writeFileSync(path.join(bundleDir, "logs.txt"), bigLogs, "utf8");
+    const bigDetailRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}?workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    assert.equal(bigDetailRes.status, 200);
+    const bigDetail = (await bigDetailRes.json()) as {
+      bundle: {
+        logsText: string;
+        logsTruncated: boolean;
+        logsTotalBytes: number;
+        agentResult: {
+          text: string;
+          isError: boolean;
+          model: string | null;
+          numTurns: number | null;
+          totalCostUsd: number | null;
+          untrackedFiles: string[];
+        } | null;
+      };
+    };
+    assert.equal(bigDetail.bundle.logsTruncated, true);
+    assert.ok(bigDetail.bundle.logsTotalBytes > 256 * 1024);
+    assert.match(bigDetail.bundle.logsText, /^\[bootstrap\] Starting task/);
+    assert.match(bigDetail.bundle.logsText, /omitted from middle of logs\.txt/);
+    assert.match(bigDetail.bundle.logsText, /VERIFIER CONTAINER/);
+    assert.ok(bigDetail.bundle.agentResult);
+    assert.equal(bigDetail.bundle.agentResult.text, "Wrote docs/PROJECT_SUMMARY.md.");
+    assert.equal(bigDetail.bundle.agentResult.isError, false);
+    assert.equal(bigDetail.bundle.agentResult.model, "claude-opus-5-6");
+    assert.equal(bigDetail.bundle.agentResult.numTurns, 12);
+    assert.deepEqual(bigDetail.bundle.agentResult.untrackedFiles, ["docs/PROJECT_SUMMARY.md"]);
+
+    // 7. Nested uncommitted artifact export is listed recursively and served safely via artifact-file
+    const nestedDir = path.join(bundleDir, "artifacts", "uncommitted", "docs");
+    mkdirSync(nestedDir, { recursive: true });
+    writeFileSync(path.join(nestedDir, "PROJECT_SUMMARY.md"), "# Recovered Summary\n", "utf8");
+    writeFileSync(path.join(nestedDir, "evil.html"), "<script>alert(1)</script>", "utf8");
+    writeFileSync(
+      path.join(bundleDir, "artifacts", "uncommitted-manifest.json"),
+      JSON.stringify({
+        version: 1,
+        exportedPrefix: "uncommitted/",
+        patchFile: "patch.diff",
+        files: [
+          {
+            path: "docs/PROJECT_SUMMARY.md",
+            status: "??",
+            bytes: 20,
+            sha256: "abc",
+            exportedAs: "uncommitted/docs/PROJECT_SUMMARY.md",
+          },
+        ],
+        skipped: [],
+      }),
+      "utf8"
+    );
+    const nestedDetailRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}?workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    assert.equal(nestedDetailRes.status, 200);
+    const nestedDetail = (await nestedDetailRes.json()) as {
+      bundle: {
+        artifacts: string[];
+        htmlPreviewFile: string | null;
+        uncommittedManifest: { files: Array<{ exportedAs: string }> } | null;
+      };
+    };
+    assert.ok(nestedDetail.bundle.artifacts.includes("uncommitted/docs/PROJECT_SUMMARY.md"));
+    assert.equal(nestedDetail.bundle.htmlPreviewFile, "index.html");
+    assert.equal(
+      nestedDetail.bundle.uncommittedManifest?.files[0]?.exportedAs,
+      "uncommitted/docs/PROJECT_SUMMARY.md"
+    );
+
+    const viewMdRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}/artifact-file?path=uncommitted%2Fdocs%2FPROJECT_SUMMARY.md&workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    assert.equal(viewMdRes.status, 200);
+    assert.match(await viewMdRes.text(), /Recovered Summary/);
+    assert.match(viewMdRes.headers.get("content-security-policy") ?? "", /sandbox/i);
+
+    // Inline HTML view under uncommitted/ is downgraded to text/plain so scripts never run
+    const viewHtmlRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}/artifact-file?path=uncommitted%2Fdocs%2Fevil.html&workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    assert.equal(viewHtmlRes.status, 200);
+    assert.match(viewHtmlRes.headers.get("content-type") ?? "", /^text\/plain/);
+
+    // Traversal rejected on artifact-file
+    const badRelRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}/artifact-file?path=..%2Flogs.txt&workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    assert.equal(badRelRes.status, 400);
+
+    // 8. Restart task creates a new immutable run with agent override & lineage tracking
+    const badRestartKey = await post(`/api/runs/${taskId}/restart?workspaceId=${wsId}`, {
+      unknownOption: true,
+    });
+    assert.equal(badRestartKey.status, 400);
+
+    const badRestartAgent = await post(`/api/runs/${taskId}/restart?workspaceId=${wsId}`, {
+      agent: "nonexistent-agent",
+    });
+    assert.equal(badRestartAgent.status, 400);
+
+    const restart1Res = await post(`/api/runs/${taskId}/restart?workspaceId=${wsId}`, {
+      agent: "codex-cli",
+      priority: 2,
+      approvalRequired: false,
+      metadata: { evalSuite: "deepeval-v1" },
+    });
+    assert.equal(restart1Res.status, 202);
+    const restart1 = (await restart1Res.json()) as {
+      accepted: boolean;
+      restartedFromTaskId: string;
+      daemonRunning: boolean;
+      task: {
+        id: string;
+        state: string;
+        priority: number;
+        envelope: {
+          title: string;
+          prompt: string;
+          agent: string;
+          approvalRequired: boolean;
+          trigger: { source: string; ruleId: string };
+          metadata: Record<string, unknown>;
+        };
+      };
+    };
+    assert.equal(restart1.accepted, true);
+    assert.equal(restart1.restartedFromTaskId, taskId);
+    assert.equal(restart1.daemonRunning, false);
+    assert.notEqual(restart1.task.id, taskId);
+    assert.equal(restart1.task.state, "queued");
+    assert.equal(restart1.task.priority, 2);
+    assert.equal(restart1.task.envelope.title, "Review U4 Artifact");
+    assert.equal(restart1.task.envelope.prompt, "Render HTML");
+    assert.equal(restart1.task.envelope.agent, "codex-cli");
+    assert.equal(restart1.task.envelope.approvalRequired, false);
+    assert.equal(restart1.task.envelope.trigger.source, "api:restart");
+    assert.equal(restart1.task.envelope.metadata.restartedFromTaskId, taskId);
+    assert.equal(restart1.task.envelope.metadata.restartRootTaskId, taskId);
+    assert.equal(restart1.task.envelope.metadata.evalSuite, "deepeval-v1");
+
+    // Second-hop restart preserves original restartRootTaskId
+    const restart2Res = await post(`/api/runs/${restart1.task.id}/restart?workspaceId=${wsId}`, {
+      agent: "demo-builder",
+      useLatestConfig: false,
+    });
+    assert.equal(restart2Res.status, 202);
+    const restart2 = (await restart2Res.json()) as {
+      task: { id: string; envelope: { metadata: Record<string, unknown> } };
+    };
+    assert.equal(restart2.task.envelope.metadata.restartedFromTaskId, restart1.task.id);
+    assert.equal(restart2.task.envelope.metadata.restartRootTaskId, taskId);
+
+    // Original completed task remains immutable
+    const origCheck = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}?workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    const origJson = (await origCheck.json()) as { task: { state: string; envelope: { agent: string } } };
+    assert.equal(origJson.task.state, "completed");
+    assert.equal(origJson.task.envelope.agent, "demo-builder");
+
+    // 9. live.log takes precedence over logs.txt and streams parsed thinking/tools live
+    const liveLogPath = path.join(bundleDir, "live.log");
+    writeFileSync(
+      liveLogPath,
+      [
+        JSON.stringify({ type: "system", subtype: "thinking_tokens", estimated_tokens: 88 }),
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            content: [
+              { type: "tool_use", id: "t1", name: "Read", input: { file_path: "README.md" } },
+            ],
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const liveRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}?workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    assert.equal(liveRes.status, 200);
+    const liveJson = (await liveRes.json()) as {
+      bundle: {
+        liveActivity: {
+          isLive: boolean;
+          source: string | null;
+          totalItems: number;
+          items: Array<{ kind: string; summary: string }>;
+        };
+      };
+    };
+    assert.equal(liveJson.bundle.liveActivity.isLive, true);
+    assert.equal(liveJson.bundle.liveActivity.source, "live.log");
+    assert.equal(liveJson.bundle.liveActivity.totalItems, 2);
+    assert.equal(liveJson.bundle.liveActivity.items[0]?.summary, "Thinking (~88 tokens)");
+    assert.equal(liveJson.bundle.liveActivity.items[1]?.summary, "README.md");
+
+    // 10. gitDiff surfaces configured gitMode from daemon.yaml
+    const modeDetailRes = await app.request(
+      `http://127.0.0.1:4320/api/runs/${taskId}?workspaceId=${wsId}`,
+      { headers: { host: "127.0.0.1:4320" } }
+    );
+    const modeDetail = (await modeDetailRes.json()) as { gitDiff: { gitMode: string } };
+    assert.equal(modeDetail.gitDiff.gitMode, "isolated-ref");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

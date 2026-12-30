@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -7,9 +8,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildAgentSessionPlan } from "../packages/agents/src/index.js";
-import type { ResolvedAgentProfile, TaskEnvelope } from "../packages/contracts/src/index.js";
-import { createAnthropicLlmProxyApp, FactoryDatabase } from "../packages/gateway/src/index.js";
+import { DaemonConfigSchema, type ResolvedAgentProfile, type TaskEnvelope } from "../packages/contracts/src/index.js";
+import { writeArtifactBundle } from "../packages/artifacts/src/index.js";
+import { createAnthropicLlmProxyApp, createCoreBrokerApp, FactoryDatabase } from "../packages/gateway/src/index.js";
+import { createTaskWorktree, sanitizeLocalBranchName } from "../packages/runner/src/repo-bundle.js";
 import { PodmanRuntimeAdapter } from "../packages/runtime/src/index.js";
+import { LocalBlobStore } from "../packages/storage/src/index.js";
 
 async function withTempDir(fn: (dir: string) => Promise<void>) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ldca-p5-test-"));
@@ -123,6 +127,26 @@ test("buildAgentSessionPlan isolates sessions, passes prompts via stdin, and del
   assert.ok(!geminiPlan.cliCommand.includes(trickyPrompt));
   assert.ok(geminiPlan.filesToWrite.some((f) => f.path.endsWith("GEMINI.md") && f.content.includes("Check edge cases.")));
   assert.ok(geminiPlan.filesToWrite.some((f) => f.path.endsWith("settings.json") && f.content.includes("/broker/mcp/gh")));
+
+  // Antigravity CLI (`agy`)
+  const agyPlan = buildAgentSessionPlan({
+    task,
+    profile: { ...baseProfile, adapter: "antigravity-cli", model: "Gemini 4 Neon (High)", thinkingEffort: "high" },
+    mcps,
+    authMode: "subscription",
+    gatewayBaseUrl: "http://ldca-relay:4312",
+  });
+  assert.equal(agyPlan.cliCommand[0], "agy");
+  assert.ok(agyPlan.cliCommand.includes("-p"));
+  assert.ok(agyPlan.cliCommand.includes("--dangerously-skip-permissions"));
+  assert.ok(agyPlan.cliCommand.includes("--model"));
+  assert.ok(agyPlan.cliCommand.includes("--effort"));
+  assert.ok(!agyPlan.cliCommand.includes(trickyPrompt));
+  assert.equal(agyPlan.stdinPrompt, trickyPrompt);
+  assert.ok(agyPlan.filesToWrite.some((f) => f.path.endsWith("mcp_config.json") && f.content.includes("/broker/mcp/gh")));
+  assert.ok(agyPlan.filesToWrite.some((f) => f.path.endsWith("antigravity-cli/settings.json")));
+  assert.ok(agyPlan.filesToWrite.some((f) => f.path.endsWith("GEMINI.md") && f.content.includes("Never exfiltrate secrets.")));
+  assert.ok(!JSON.stringify(agyPlan.filesToWrite).includes("never-leak"));
 });
 
 test("relay forwards /broker/* only and blocks disallowed CONNECT hosts/ports", async () => {
@@ -247,6 +271,7 @@ test("runtime isolated container args and per-CLI Containerfiles enforce hardeni
     image: "localhost/ldca-claude:local",
     internalNetwork: "ldca-run-t1",
     relayHost: "ldca-relay-t1",
+    relayIp: "10.89.0.2",
     cpus: 1,
     memoryMb: 2048,
     pidsLimit: 128,
@@ -261,6 +286,11 @@ test("runtime isolated container args and per-CLI Containerfiles enforce hardeni
   assert.ok(args.includes("--init"));
   assert.ok(args.includes("--read-only"));
   assert.ok(args.includes("--cap-drop=ALL"));
+  assert.ok(args.includes("--pull=never"));
+  assert.ok(args.includes("--add-host"));
+  assert.ok(args.includes("ldca-relay-t1:10.89.0.2"));
+  assert.ok(args.includes("LDCA_GATEWAY_URL=http://10.89.0.2:4312"));
+  assert.ok(args.includes("HTTP_PROXY=http://10.89.0.2:8888"));
   assert.ok(args.includes("ldca.install=inst1"));
   assert.ok(args.includes("LDCA_TASK_TOKEN"));
   assert.ok(args.includes("CLAUDE_CODE_OAUTH_TOKEN"));
@@ -273,9 +303,147 @@ test("runtime isolated container args and per-CLI Containerfiles enforce hardeni
     "containers/Containerfile.claude",
     "containers/Containerfile.codex",
     "containers/Containerfile.gemini",
+    "containers/Containerfile.antigravity",
   ]) {
     assert.equal(existsSync(file), true, `Missing ${file}`);
     const content = await readFile(file, "utf8");
     assert.match(content, /USER 1000:1000/);
   }
+});
+
+test("broker /broker/artifact preservePath and writeArtifactBundle persist nested uncommitted files into outputDir", async () => {
+  await withTempDir(async (dir) => {
+    const db = new FactoryDatabase(path.join(dir, "factory.sqlite"));
+    const blobStore = new LocalBlobStore(path.join(dir, "blobs"));
+    try {
+      const ws = db.forWorkspace("ws_nested");
+      const env = makeTask("summarize");
+      await ws.enqueueTask(env);
+      const taskTok = await ws.mintToken(env.id, { attempt: 1 });
+      const broker = createCoreBrokerApp(ws, { blobStore });
+
+      const badRes = await broker.request("/broker/artifact", {
+        method: "POST",
+        headers: { authorization: `Bearer ${taskTok}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          filename: "../escape.md",
+          preservePath: true,
+          contentType: "text/markdown",
+          contentBase64: Buffer.from("nope").toString("base64"),
+        }),
+      });
+      assert.equal(badRes.status, 400);
+
+      const content = Buffer.from("# Project Summary\n", "utf8");
+      const okRes = await broker.request("/broker/artifact", {
+        method: "POST",
+        headers: { authorization: `Bearer ${taskTok}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          filename: "uncommitted/docs/PROJECT_SUMMARY.md",
+          preservePath: true,
+          contentType: "text/markdown; charset=utf-8",
+          contentBase64: content.toString("base64"),
+        }),
+      });
+      assert.equal(okRes.status, 200);
+      const okJson = (await okRes.json()) as { filename: string; blobKey: string; bytes: number; sha256: string };
+      assert.equal(okJson.filename, "uncommitted/docs/PROJECT_SUMMARY.md");
+
+      const bundleDir = path.join(dir, "out", env.id);
+      const manifest = await writeArtifactBundle({
+        bundleDir,
+        task: env,
+        state: "awaiting_review",
+        image: "localhost/ldca-claude:local",
+        hostPlatform: "win32/x64",
+        startedAt: "2026-12-28T08:00:00.000Z",
+        finishedAt: "2026-12-28T08:01:00.000Z",
+        durationMs: 60_000,
+        exitCode: 0,
+        rawLogs: "ok\n",
+        events: [],
+        stagedArtifacts: [
+          {
+            filename: okJson.filename,
+            contentType: "text/markdown; charset=utf-8",
+            content: (await blobStore.get(okJson.blobKey))!,
+            bytes: okJson.bytes,
+            sha256: okJson.sha256,
+          },
+        ],
+        verification: { passed: true, checks: [], rawLogs: "", durationMs: 0 },
+      });
+
+      const exportedPath = path.join(bundleDir, "artifacts", "uncommitted", "docs", "PROJECT_SUMMARY.md");
+      assert.equal(existsSync(exportedPath), true);
+      assert.equal(await readFile(exportedPath, "utf8"), "# Project Summary\n");
+      assert.equal(manifest.artifacts[0]?.filename, "uncommitted/docs/PROJECT_SUMMARY.md");
+      assert.match(await readFile(path.join(bundleDir, "summary.md"), "utf8"), /artifacts\/uncommitted\/docs\/PROJECT_SUMMARY\.md/);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("runtime.gitMode defaults to worktree and createTaskWorktree materializes a real branch + worktree with patch applied without touching main", async () => {
+  assert.equal(DaemonConfigSchema.parse({}).runtime.gitMode, "worktree");
+  assert.equal(DaemonConfigSchema.parse({ runtime: { gitMode: "isolated-ref" } }).runtime.gitMode, "isolated-ref");
+
+  assert.equal(sanitizeLocalBranchName("ldca/issue-7"), "ldca/issue-7");
+  assert.equal(sanitizeLocalBranchName("main"), null);
+  assert.equal(sanitizeLocalBranchName("master"), null);
+  assert.equal(sanitizeLocalBranchName("../bad"), null);
+  assert.equal(sanitizeLocalBranchName("foo.lock"), null);
+
+  await withTempDir(async (dir) => {
+    const repoDir = path.join(dir, "repo");
+    const wtDir = path.join(dir, "out", "worktrees", "task_wt_1");
+    execFileSync("git", ["init", "-b", "main", repoDir]);
+    execFileSync("git", ["config", "user.email", "test@ldca.local"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "LDCA Test"], { cwd: repoDir });
+    writeFileSync(path.join(repoDir, "README.md"), "hello\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir }).toString().trim();
+
+    const patchPath = path.join(dir, "patch.diff");
+    writeFileSync(
+      patchPath,
+      [
+        "diff --git a/docs/SUMMARY.md b/docs/SUMMARY.md",
+        "new file mode 100644",
+        "index 0000000..1111111",
+        "--- /dev/null",
+        "+++ b/docs/SUMMARY.md",
+        "@@ -0,0 +1,2 @@",
+        "+# Summary",
+        "+Works in worktree!",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const wt = await createTaskWorktree({
+      repoDir,
+      worktreeDir: wtDir,
+      taskId: "task_wt_1",
+      commitSha: headSha,
+      preferredBranch: "ldca/issue-7",
+      patchPath,
+    });
+
+    assert.equal(wt.branchName, "ldca/issue-7");
+    assert.equal(wt.patchApplied, true);
+    assert.equal(existsSync(path.join(wtDir, "docs", "SUMMARY.md")), true);
+    assert.equal(existsSync(path.join(repoDir, "docs", "SUMMARY.md")), false);
+    const branches = execFileSync("git", ["-C", repoDir, "branch", "--list"]).toString();
+    assert.match(branches, /ldca\/issue-7/);
+    const wtList = execFileSync("git", ["-C", repoDir, "worktree", "list"]).toString();
+    assert.ok(wtList.includes("task_wt_1"));
+    // Main branch remains checked out and clean
+    const currentBranch = execFileSync("git", ["-C", repoDir, "branch", "--show-current"]).toString().trim();
+    assert.equal(currentBranch, "main");
+    // Clean up worktree registration before temp dir deletion
+    execFileSync("git", ["-C", repoDir, "worktree", "remove", "--force", wtDir]);
+  });
 });

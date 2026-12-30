@@ -360,6 +360,89 @@ function runMigration001(db: DatabaseSync, opts: MigrationOptions): void {
   );
 }
 
+function runMigration002(db: DatabaseSync): void {
+  const now = new Date().toISOString();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memories (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      normalized_title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      tags_json TEXT NOT NULL,
+      importance INTEGER NOT NULL DEFAULT 3,
+      status TEXT NOT NULL,
+      trust TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      supersedes_id TEXT,
+      source_workspace_id TEXT,
+      source_task_id TEXT,
+      source_agent TEXT,
+      source_trigger TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      updated_ms INTEGER NOT NULL,
+      use_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS memories_scope_status_updated
+      ON memories (scope, status, updated_ms DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS memories_scope_content_hash_live
+      ON memories (scope, content_hash)
+      WHERE status IN ('active', 'pending');
+  `);
+  db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, ?, ?)").run(
+    "002_persistent_memory",
+    now
+  );
+}
+
+function runMigration003(db: DatabaseSync): void {
+  const now = new Date().toISOString();
+  const cols = columnNames(db, "workspaces");
+  if (!cols.has("work_output_dir")) {
+    db.exec("ALTER TABLE workspaces ADD COLUMN work_output_dir TEXT;");
+  }
+  db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, ?, ?)").run(
+    "003_work_output_dir",
+    now
+  );
+}
+
+function runMigration004(db: DatabaseSync): void {
+  const now = new Date().toISOString();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS task_questions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      attempt INTEGER NOT NULL DEFAULT 1,
+      question TEXT NOT NULL,
+      options_json TEXT NOT NULL,
+      context TEXT,
+      status TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      mention TEXT,
+      external_ref_json TEXT,
+      delivery_status TEXT NOT NULL DEFAULT 'none',
+      delivery_error TEXT,
+      answer TEXT,
+      answered_by TEXT,
+      answer_source TEXT,
+      created_at TEXT NOT NULL,
+      answered_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS task_questions_task_status
+      ON task_questions (workspace_id, task_id, status);
+    CREATE INDEX IF NOT EXISTS task_questions_status_created
+      ON task_questions (workspace_id, status, created_at DESC);
+  `);
+  db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (4, ?, ?)").run(
+    "004_task_questions",
+    now
+  );
+}
+
 export function runMigrations(db: DatabaseSync, opts: MigrationOptions = {}): void {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA busy_timeout = 5000;");
@@ -388,6 +471,39 @@ export function runMigrations(db: DatabaseSync, opts: MigrationOptions = {}): vo
       throw err;
     } finally {
       db.exec("PRAGMA foreign_keys = ON;");
+    }
+  }
+
+  if (!applied.has(2)) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      runMigration002(db);
+      db.exec("COMMIT;");
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  if (!applied.has(3)) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      runMigration003(db);
+      db.exec("COMMIT;");
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  if (!applied.has(4)) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      runMigration004(db);
+      db.exec("COMMIT;");
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
     }
   }
 }

@@ -98,6 +98,11 @@ agents:
     model: "o4-mini"
     thinkingEffort: "medium"
 
+  antigravity-cli:
+    adapter: "antigravity-cli"
+    enabled: true
+    thinkingEffort: "high"
+
 # Global guardrails and skills loaded from files or directories (SKILL.md supported).
 # Paths resolve relative to this config file's directory (or repo root).
 guardrails: []

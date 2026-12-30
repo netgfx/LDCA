@@ -11,9 +11,11 @@
     "ldca": "tsx packages/runner/src/cli.ts",
     "doctor": "tsx packages/runner/src/cli.ts doctor",
     "build-image": "tsx packages/runner/src/cli.ts build-image",
+    "build-images": "tsx packages/runner/src/cli.ts build-images",
+    "start": "tsx packages/runner/src/cli.ts start",
     "run-once": "tsx packages/runner/src/cli.ts run-once",
     "typecheck": "tsc -p tsconfig.base.json --noEmit && pnpm -r typecheck",
-    "test": "node --import tsx --test tests/contracts.test.ts tests/config.test.ts tests/phase0.test.ts tests/phase1.test.ts tests/phase2.test.ts tests/phase3.test.ts tests/phase4.test.ts tests/phase5.test.ts tests/ui-u1.test.ts tests/ui-u2.test.ts tests/ui-u3.test.ts tests/ui-u4.test.ts"
+    "test": "node --import tsx --test tests/contracts.test.ts tests/config.test.ts tests/phase0.test.ts tests/phase1.test.ts tests/phase2.test.ts tests/phase3.test.ts tests/phase4.test.ts tests/phase5.test.ts tests/ui-u1.test.ts tests/ui-u2.test.ts tests/ui-u3.test.ts tests/ui-u4.test.ts tests/ui-diagnostics.test.ts tests/ui-action-dag.test.ts tests/memory.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

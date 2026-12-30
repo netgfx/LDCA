@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createWriteStream, type WriteStream } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,8 +7,10 @@ import { getAgentAdapter } from "@ldca/agents";
 import { runVisualValidation, writeArtifactBundle, type StagedArtifact } from "@ldca/artifacts";
 import {
   DEFAULT_WORKSPACE_ID,
+  sanitizeArtifactRelPath,
   type BlobStore,
   type ContainerRunResult,
+  type GitMode,
   type HostProbe,
   type ResolvedFactoryConfig,
   type RuntimeAdapter,
@@ -19,7 +22,12 @@ import {
 import type { FactoryDatabase, StoredTask } from "@ldca/gateway";
 import type { StorageLayout } from "@ldca/storage";
 import { resolveAgentProfile } from "@ldca/triggers";
-import { importRepoBundleResult, isGitRepository } from "./repo-bundle.js";
+import {
+  createTaskWorktree,
+  getHeadCommit,
+  importRepoBundleResult,
+  isGitRepository,
+} from "./repo-bundle.js";
 
 export interface IsolatedRelayRuntime {
   runIsolatedAgentWithRelay(params: {
@@ -35,8 +43,11 @@ export interface IsolatedRelayRuntime {
     attempt: number;
     agentMode: string;
     subscriptionToken?: string;
+    credentialEnv?: Record<string, string>;
     extraEnv?: Record<string, string>;
     signal?: AbortSignal;
+    onStdoutChunk?: (chunk: string) => void;
+    onStderrChunk?: (chunk: string) => void;
   }): Promise<ContainerRunResult>;
 }
 
@@ -53,11 +64,16 @@ export interface RunTaskOptions {
   gatewayPort: number;
   config?: ResolvedFactoryConfig;
   workspaceId?: string;
+  workspaceSlug?: string;
+  /** Optional custom folder for actual work (git worktree checkouts & deliverable files). */
+  workOutputDir?: string;
   isolatedRelay?: {
     relayImage: string;
     installId: string;
     repoDir?: string;
+    gitMode?: GitMode;
     subscriptionToken?: string;
+    credentialEnv?: Record<string, string>;
     signal?: AbortSignal;
   };
   withVisualLock?: <T>(fn: () => Promise<T>) => Promise<T>;
@@ -87,6 +103,60 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
   });
   const gatewayUrl = `http://${hostProbe.gatewayHost}:${opts.gatewayPort}`;
   let logs = "";
+  const bundleDir = storage.getOutputBundleDir(task.id, task.envelope.createdAt);
+  const liveLogPath = path.join(bundleDir, "live.log");
+  let liveStream: WriteStream | null = null;
+  let liveBytes = 0;
+  let liveLineBufOut = "";
+  let liveLineBufErr = "";
+  const MAX_LIVE_LOG_BYTES = 4 * 1024 * 1024;
+  let liveWriterClosed = false;
+
+  const writeLiveLine = (prefix: string, line: string) => {
+    if (!liveStream || liveWriterClosed || liveBytes >= MAX_LIVE_LOG_BYTES) return;
+    const text = `${prefix}${line}\n`;
+    liveBytes += Buffer.byteLength(text, "utf8");
+    try {
+      liveStream.write(text);
+    } catch {
+      // ignore live-log write errors
+    }
+  };
+  const makeChunkHandler = (isErr: boolean) => (chunk: string) => {
+    if (!liveStream || liveWriterClosed) return;
+    if (isErr) liveLineBufErr += chunk;
+    else liveLineBufOut += chunk;
+    const current = isErr ? liveLineBufErr : liveLineBufOut;
+    const parts = current.split(/\r?\n/);
+    const remainder = parts.pop() ?? "";
+    if (isErr) liveLineBufErr = remainder;
+    else liveLineBufOut = remainder;
+    for (const line of parts) {
+      writeLiveLine(isErr ? "[stderr] " : "", line);
+    }
+  };
+  const closeLiveLog = async (removeFile: boolean) => {
+    if (liveLineBufOut) {
+      writeLiveLine("", liveLineBufOut);
+      liveLineBufOut = "";
+    }
+    if (liveLineBufErr) {
+      writeLiveLine("[stderr] ", liveLineBufErr);
+      liveLineBufErr = "";
+    }
+    if (liveStream && !liveWriterClosed) {
+      liveWriterClosed = true;
+      const stream = liveStream;
+      liveStream = null;
+      await new Promise<void>((resolve) => {
+        stream.end(() => resolve());
+        stream.once("error", () => resolve());
+      });
+    }
+    if (removeFile) {
+      await rm(liveLogPath, { force: true }).catch(() => {});
+    }
+  };
 
   try {
     const profile = resolveAgentProfile(opts.config, task.envelope.agent);
@@ -95,6 +165,16 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
     }
     const adapter = getAgentAdapter(profile.adapter);
     const containerEnv = adapter.buildContainerEnv(task.envelope, profile);
+
+    await mkdir(bundleDir, { recursive: true }).catch(() => {});
+    try {
+      liveStream = createWriteStream(liveLogPath, { flags: "w", encoding: "utf8" });
+      liveStream.on("error", () => {
+        liveWriterClosed = true;
+      });
+    } catch {
+      liveStream = null;
+    }
 
     const movedToRunning = await wsStore.transitionTask({
       taskId: task.id,
@@ -122,8 +202,11 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
             attempt,
             agentMode: containerEnv.LDCA_AGENT_MODE ?? profile.adapter,
             subscriptionToken: opts.isolatedRelay.subscriptionToken,
+            credentialEnv: opts.isolatedRelay.credentialEnv,
             extraEnv: containerEnv,
             signal: opts.isolatedRelay.signal,
+            onStdoutChunk: makeChunkHandler(false),
+            onStderrChunk: makeChunkHandler(true),
           })
         : await runtime.runAgentContainer({
             task: task.envelope,
@@ -134,6 +217,8 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
             taskToken,
             hostProbe,
             env: containerEnv,
+            onStdoutChunk: makeChunkHandler(false),
+            onStderrChunk: makeChunkHandler(true),
           });
 
     logs += `=== AGENT CONTAINER (${runResult.durationMs}ms, exit ${runResult.exitCode}) ===\n`;
@@ -166,34 +251,151 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
 
     const target = staged.find((a) => a.filename === task.envelope.verify.requiredFile);
 
+    // If the agent paused itself via POST /broker/questions (ldca-ask.mjs), keep the task
+    // in waiting_for_response without running verification or overwriting state on container exit.
+    const openQuestion = db.questions.getOpenQuestionForTask(workspaceId, task.id);
+    if (openQuestion) {
+      const pausedAt = new Date().toISOString();
+      const pauseVerification: VerificationResult = {
+        passed: false,
+        checks: [
+          {
+            name: "awaiting-human-response",
+            passed: false,
+            detail: `Paused for human input (question ${openQuestion.id} via ${openQuestion.channel})`,
+          },
+        ],
+        rawLogs: "Skipped verifier because agent paused with an open question.",
+        durationMs: 0,
+      };
+      await writeArtifactBundle({
+        bundleDir,
+        task: task.envelope,
+        state: "waiting_for_response",
+        image: opts.image,
+        hostPlatform: `${hostProbe.os}/${hostProbe.arch}`,
+        startedAt,
+        finishedAt: pausedAt,
+        durationMs: Date.now() - startedMs,
+        exitCode: runResult.exitCode,
+        rawLogs: logs,
+        events: await wsStore.listEvents(task.id),
+        stagedArtifacts: staged,
+        verification: pauseVerification,
+      });
+      await closeLiveLog(true);
+      await wsStore.transitionTask({
+        taskId: task.id,
+        leaseEpoch,
+        allowedFrom: ["provisioning", "running", "verifying"],
+        toState: "waiting_for_response",
+        message: "Paused awaiting human response",
+      });
+      return { state: "waiting_for_response", bundleDir, verification: pauseVerification };
+    }
+
     // Safely import agent git bundle into refs/ldca/<taskId> without modifying the host branch.
+    // In default `gitMode: "worktree"`, also materialize a normal local branch + `git worktree`
+    // (including uncommitted/untracked patch.diff) so changes show up in VS Code / GitHub Desktop / `git branch`.
     const resultBundle = staged.find((a) => a.filename === "result.bundle");
+    const patchArtifact = staged.find((a) => a.filename === "patch.diff" && a.bytes > 0);
+    const uncommittedManifestArtifact = staged.find((a) => a.filename === "uncommitted-manifest.json");
+    const gitMode: GitMode = opts.isolatedRelay?.gitMode ?? "worktree";
+    let createdWorktree = false;
     if (
       runResult.exitCode === 0 &&
-      resultBundle &&
       opts.isolatedRelay?.repoDir &&
+      (resultBundle || patchArtifact) &&
       (await isGitRepository(opts.isolatedRelay.repoDir))
     ) {
       const tmpImportDir = await mkdtemp(path.join(os.tmpdir(), "ldca-import-"));
       try {
-        const tmpBundle = path.join(tmpImportDir, "result.bundle");
-        await writeFile(tmpBundle, resultBundle.content);
-        const imported = await importRepoBundleResult({
-          repoDir: opts.isolatedRelay.repoDir,
-          resultBundlePath: tmpBundle,
-          taskId: task.id,
-        });
-        await wsStore.appendEvent(
-          {
-            ts: new Date().toISOString(),
+        const hostHead = await getHeadCommit(opts.isolatedRelay.repoDir, "HEAD").catch(() => null);
+        let importedCommitSha = hostHead;
+
+        if (resultBundle) {
+          const tmpBundle = path.join(tmpImportDir, "result.bundle");
+          await writeFile(tmpBundle, resultBundle.content);
+          const imported = await importRepoBundleResult({
+            repoDir: opts.isolatedRelay.repoDir,
+            resultBundlePath: tmpBundle,
             taskId: task.id,
-            source: "gateway",
-            kind: "info",
-            message: `Imported agent commit ${imported.commitSha.slice(0, 12)} into ${imported.refName}`,
-            data: { refName: imported.refName, commitSha: imported.commitSha },
-          },
-          { attempt }
-        );
+          });
+          importedCommitSha = imported.commitSha;
+          await wsStore.appendEvent(
+            {
+              ts: new Date().toISOString(),
+              taskId: task.id,
+              source: "gateway",
+              kind: "info",
+              message: `Imported agent commit ${imported.commitSha.slice(0, 12)} into ${imported.refName}`,
+              data: { refName: imported.refName, commitSha: imported.commitSha, gitMode },
+            },
+            { attempt }
+          );
+        }
+
+        const hasCommittedChanges =
+          Boolean(importedCommitSha) && Boolean(hostHead) && importedCommitSha !== hostHead;
+        const hasPatchChanges = Boolean(patchArtifact);
+
+        if (gitMode === "worktree" && importedCommitSha && (hasCommittedChanges || hasPatchChanges)) {
+          let preferredBranch: string | null = null;
+          if (uncommittedManifestArtifact) {
+            try {
+              const parsed = JSON.parse(
+                Buffer.from(uncommittedManifestArtifact.content).toString("utf8")
+              ) as { containerBranch?: unknown };
+              if (typeof parsed.containerBranch === "string") {
+                preferredBranch = parsed.containerBranch;
+              }
+            } catch {
+              preferredBranch = null;
+            }
+          }
+
+          let tmpPatchPath: string | null = null;
+          if (patchArtifact) {
+            tmpPatchPath = path.join(tmpImportDir, "patch.diff");
+            await writeFile(tmpPatchPath, patchArtifact.content);
+          }
+
+          const safeTaskId = task.id.replace(/[^a-zA-Z0-9._-]/g, "-");
+          const id6 = workspaceId.replace(/^ws_/, "").slice(-6).toLowerCase();
+          const worktreeBase = opts.workOutputDir
+            ? path.resolve(opts.workOutputDir, `${opts.workspaceSlug ?? "workspace"}--${id6}`)
+            : path.resolve(bundleDir, "..", "..");
+          const worktreeDir = path.join(worktreeBase, "worktrees", safeTaskId);
+          const wt = await createTaskWorktree({
+            repoDir: opts.isolatedRelay.repoDir,
+            worktreeDir,
+            taskId: task.id,
+            commitSha: importedCommitSha,
+            preferredBranch,
+            patchPath: tmpPatchPath,
+          });
+          createdWorktree = true;
+          await wsStore.appendEvent(
+            {
+              ts: new Date().toISOString(),
+              taskId: task.id,
+              source: "gateway",
+              kind: "info",
+              message: wt.patchApplyError
+                ? `Created worktree on branch ${wt.branchName} (${wt.worktreeDir}), but patch apply failed: ${wt.patchApplyError}`
+                : `Created worktree on branch ${wt.branchName} at ${wt.worktreeDir}${wt.patchApplied ? " (patch applied unstaged)" : ""}`,
+              data: {
+                gitMode: "worktree",
+                branchName: wt.branchName,
+                worktreeDir: wt.worktreeDir,
+                commitSha: wt.commitSha,
+                patchApplied: wt.patchApplied,
+                ...(wt.patchApplyError ? { patchApplyError: wt.patchApplyError } : {}),
+              },
+            },
+            { attempt }
+          );
+        }
       } catch (err) {
         await wsStore.appendEvent(
           {
@@ -201,7 +403,7 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
             taskId: task.id,
             source: "gateway",
             kind: "error",
-            message: `Failed to import result.bundle: ${err instanceof Error ? err.message : String(err)}`,
+            message: `Failed to import git result: ${err instanceof Error ? err.message : String(err)}`,
           },
           { attempt }
         );
@@ -270,7 +472,6 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
     logs += `\n=== VERIFIER CONTAINER (${verification.durationMs}ms, passed=${verification.passed}) ===\n`;
     logs += `${verification.rawLogs}\n`;
 
-    const bundleDir = storage.getOutputBundleDir(task.id, task.envelope.createdAt);
     let visualVerification: VisualValidationResult | undefined;
 
     const visualEnabled =
@@ -351,6 +552,54 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
       verification,
       visualVerification,
     });
+    await closeLiveLog(true);
+
+    // If a custom Work Output folder is configured and no git worktree already holds the files
+    // (e.g. plain non-git folder or isolated-ref mode), export deliverables there separately from logs.
+    if (opts.workOutputDir && !createdWorktree && runResult.exitCode === 0) {
+      const id6 = workspaceId.replace(/^ws_/, "").slice(-6).toLowerCase();
+      const day = task.envelope.createdAt.slice(0, 10);
+      const safeTaskId = task.id.replace(/[^a-zA-Z0-9._-]/g, "-");
+      const workDir = path.resolve(
+        opts.workOutputDir,
+        `${opts.workspaceSlug ?? "workspace"}--${id6}`,
+        day,
+        safeTaskId
+      );
+      const deliverables = staged.filter(
+        (a) =>
+          a.filename.startsWith("uncommitted/") ||
+          (task.envelope.verify.requiredFile && a.filename === task.envelope.verify.requiredFile)
+      );
+      if (deliverables.length > 0) {
+        for (const item of deliverables) {
+          const relRaw = item.filename.startsWith("uncommitted/")
+            ? item.filename.slice("uncommitted/".length)
+            : item.filename;
+          try {
+            const safeRel = sanitizeArtifactRelPath(relRaw);
+            const dest = path.resolve(workDir, safeRel);
+            const check = path.relative(workDir, dest);
+            if (!check || check.startsWith("..") || path.isAbsolute(check)) continue;
+            await mkdir(path.dirname(dest), { recursive: true });
+            await writeFile(dest, item.content);
+          } catch {
+            // skip invalid deliverable path
+          }
+        }
+        await wsStore.appendEvent(
+          {
+            ts: new Date().toISOString(),
+            taskId: task.id,
+            source: "gateway",
+            kind: "info",
+            message: `Exported ${deliverables.length} work deliverable(s) to ${workDir}`,
+            data: { workOutputDir: workDir, count: deliverables.length },
+          },
+          { attempt }
+        );
+      }
+    }
 
     if (cancelledDuringRun) {
       await wsStore.transitionTask({
@@ -410,6 +659,7 @@ export async function executeTask(opts: RunTaskOptions): Promise<{
     }
     throw err;
   } finally {
+    await closeLiveLog(false);
     await wsStore.revokeTokens(task.id);
   }
 }
